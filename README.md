@@ -1,6 +1,9 @@
 # effect-auto-rpc
 
 A tiny, **Effect v4-native RPC framework** (~1,000 LOC, pure Web Standard Fetch API, zero `@orpc/*` dependencies, `effect` as its sole peer dependency).
+(I just wanted to go full Effect, sorry oRPC!)
+
+Not using Effect? I recommend https://orpc.dev/ it's so good.
 
 Designed for zero-friction Effect v4 backends and smooth oRPC migration:
 
@@ -10,7 +13,6 @@ Designed for zero-friction Effect v4 backends and smooth oRPC migration:
 - **Native multipart `File` uploads** — use `RpcFile` in `Schema.Struct(...)` with `maxUploadBytes` enforcement.
 - **OpenAPI 3.1.0 out of the box** — derived directly from Effect v4 Schemas at `GET /rpc/openapi.json`.
 - **Drop-in TanStack Query v5 proxy** — `.queryOptions()`, `.mutationOptions()`, `.key()`, composable interceptors (`inProject`), and `prefetchDiff()`.
-- **Runtime-agnostic** — works in Bun, Node 20+, Cloudflare Workers, Deno, Hono, and browsers.
 
 ## Install
 
