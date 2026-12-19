@@ -85,6 +85,11 @@ const wrapNetworkError = (path: string) => (cause: unknown): RpcClientError =>
     ? cause
     : new RpcClientError({ status: 0, code: "NETWORK_ERROR", message: cause instanceof Error ? cause.message : String(cause), data: cause, path })
 
+const decodeEntities = (raw: unknown, meta: unknown): ReadonlyArray<EntityRecord> =>
+  Array.isArray(raw)
+    ? (Array.isArray(meta) && meta.length > 0 ? deserializeEnvelope({ json: raw, meta: meta as WireEnvelope["meta"] }) : raw) as ReadonlyArray<EntityRecord>
+    : []
+
 /** Create a zero-overhead typed Effect + Promise RPC client for any `effect-auto-rpc` router. */
 export const createRpcClient = <TRouter extends Router>(options: RpcClientOptions): RpcClient<TRouter> => {
   const baseUrl = options.url.replace(/\/+$/, "")
@@ -111,8 +116,9 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
         if (!res.ok) throw toClientError(res.status, path, payload)
         if (P.isObject(payload)) {
           const rec = payload as Record<string, unknown>
-          if (Array.isArray(rec.entities) && rec.entities.length > 0 && options.onEntities) {
-            await options.onEntities(rec.entities as ReadonlyArray<EntityRecord>)
+          const entities = decodeEntities(rec.entities, rec.entitiesMeta)
+          if (entities.length > 0 && options.onEntities) {
+            await options.onEntities(entities)
           }
           if ("json" in rec) return deserializeEnvelope(rec as unknown as WireEnvelope)
         }
@@ -146,7 +152,7 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
         const payload = await parseResponseJson(res)
         if (!res.ok) throw toClientError(res.status, "__batch", payload)
         const batch = payload as BatchResponsePayload
-        const entities = Array.isArray(batch.entities) ? batch.entities : []
+        const entities = decodeEntities(batch.entities, batch.entitiesMeta)
         if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
         const results: Record<string, unknown> = {}
         for (const item of batch.results) {

@@ -636,4 +636,40 @@ describe("effect-auto-rpc", () => {
 
     await rig.handler.dispose()
   })
+
+  it("round-trips Date and BigInt inside EntityPoolCollector across single and batch calls", async () => {
+    const joinedAt = new Date("2026-01-15T12:34:56.000Z")
+    const r = router({
+      profile: rpc.handler(
+        Effect.fn("profile")(function* () {
+          const pool = yield* EntityPoolCollector
+          const record = { id: "u1", joinedAt, credits: 9007199254740993n }
+          yield* pool.add({ table: "users", pk: "u1", record })
+          return record
+        })
+      )
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const seen: Array<EntityRecord> = []
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: (input, init) => handler(new Request(input, init)),
+      onEntities: (entities) => {
+        seen.push(...entities)
+      }
+    })
+
+    const single = await client.profile()
+    expect(single.joinedAt).toEqual(joinedAt)
+    expect(single.credits).toBe(9007199254740993n)
+    expect((seen[0]?.record as { joinedAt: unknown; credits: unknown }).joinedAt).toEqual(joinedAt)
+    expect((seen[0]?.record as { joinedAt: unknown; credits: unknown }).credits).toBe(9007199254740993n)
+
+    const batch = await client.$batch({ p: client.profile.$call() })
+    expect(batch.results.p.credits).toBe(9007199254740993n)
+    expect((batch.entities[0]?.record as { joinedAt: unknown; credits: unknown }).joinedAt).toEqual(joinedAt)
+    expect((batch.entities[0]?.record as { joinedAt: unknown; credits: unknown }).credits).toBe(9007199254740993n)
+
+    await handler.dispose()
+  })
 })

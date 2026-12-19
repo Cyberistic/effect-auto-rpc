@@ -6,7 +6,7 @@ import { EntityPoolCollector, InvalidInputError, RpcRequest, flattenRouter, type
 export interface BatchCallResultSuccess { readonly id: string; readonly ok: true; readonly data: WireEnvelope }
 export interface BatchCallResultFailure { readonly id: string; readonly ok: false; readonly status: number; readonly error: Readonly<Record<string, unknown>> }
 export type BatchCallResult = BatchCallResultSuccess | BatchCallResultFailure
-export interface BatchResponsePayload { readonly results: ReadonlyArray<BatchCallResult>; readonly entities: ReadonlyArray<EntityRecord> }
+export interface BatchResponsePayload { readonly results: ReadonlyArray<BatchCallResult>; readonly entities: ReadonlyArray<EntityRecord>; readonly entitiesMeta?: WireEnvelope["meta"] | undefined }
 
 export interface RpcHandlerOptions<R = never> {
   readonly prefix?: string | undefined
@@ -26,6 +26,12 @@ export interface RpcHandler {
 const REDACTED = { code: "INTERNAL_SERVER_ERROR", message: "Internal server error" } as const
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8" } })
+const encodeEntities = (entities: ReadonlyArray<EntityRecord>): { readonly entities: ReadonlyArray<EntityRecord>; readonly entitiesMeta?: WireEnvelope["meta"] } => {
+  const env = serializeEnvelope(entities)
+  return env.meta !== undefined && env.meta.length > 0
+    ? { entities: env.json as ReadonlyArray<EntityRecord>, entitiesMeta: env.meta }
+    : { entities: env.json as ReadonlyArray<EntityRecord> }
+}
 
 const extractErrorPayload = (error: Record<string, unknown>): Record<string, unknown> => {
   const out: Record<string, unknown> = {}
@@ -133,7 +139,7 @@ export function createRpcHandler<TRouter extends Router, R = InferRouterServices
             }),
           { concurrency: "unbounded" }
         )
-        return { results, entities: yield* collector.drain } satisfies BatchResponsePayload
+        return { results, ...encodeEntities(yield* collector.drain) } satisfies BatchResponsePayload
       })
     )
     if (Exit.isSuccess(exit)) return jsonResponse(exit.value, 200)
@@ -159,7 +165,7 @@ export function createRpcHandler<TRouter extends Router, R = InferRouterServices
     )
     if (Exit.isSuccess(exit)) {
       const env = serializeEnvelope(exit.value.output)
-      return jsonResponse(exit.value.entities.length > 0 ? { ...env, entities: exit.value.entities } : env, 200)
+      return jsonResponse(exit.value.entities.length > 0 ? { ...env, ...encodeEntities(exit.value.entities) } : env, 200)
     }
     const mapped = mapFailure(exit.cause, proc, procPath, opts.onDefect)
     return jsonResponse(mapped.body, mapped.status)

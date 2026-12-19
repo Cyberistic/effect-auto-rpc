@@ -1,34 +1,34 @@
 # effect-auto-rpc
 
-A clean, standalone **Effect v4-native RPC framework** (~1,000 LOC, zero `@orpc/*` dependencies, `effect` as its sole runtime dependency).
+A tiny, **Effect v4-native RPC framework** (~1,000 LOC, pure Web Standard Fetch API, zero `@orpc/*` dependencies, `effect` as its sole peer dependency).
 
-Built for zero-friction migration from oRPC to Effect v4, with **1 single Effect fiber per HTTP request**, lossless wire envelopes, first-class diff-only batching + entity-pool hydration for `@tinyquery/ts` and TanStack DB, native multipart `File` uploads, OpenAPI 3.1 generation, and a drop-in TanStack Query proxy.
+Designed for zero-friction Effect v4 backends and smooth oRPC migration:
 
-## Architecture
+- **1 Effect fiber per HTTP request** — middleware is just an Effect `Layer` (no `runPromise` ping-pong).
+- **oRPC-compatible `{ json, meta }` wire envelope** — `Date`, `BigInt`, `Set`, `Map`, `RegExp`, and `undefined` survive JSON losslessly.
+- **1-fiber `$batch()` & entity-pool hydration** — fan out multiple procedures in one `POST /rpc/__batch` request and return deduplicated `{ table, pk, record }[]` alongside results.
+- **Native multipart `File` uploads** — use `RpcFile` in `Schema.Struct(...)` with `maxUploadBytes` enforcement.
+- **OpenAPI 3.1.0 out of the box** — derived directly from Effect v4 Schemas at `GET /rpc/openapi.json`.
+- **Drop-in TanStack Query v5 proxy** — `.queryOptions()`, `.mutationOptions()`, `.key()`, composable interceptors (`inProject`), and `prefetchDiff()`.
+- **Runtime-agnostic** — works in Bun, Node 20+, Cloudflare Workers, Deno, Hono, and browsers.
 
-| Module | Responsibility |
-| --- | --- |
-| `src/envelope.ts` | oRPC-compatible `{ json, meta }` wire codec (`Date`, `BigInt`, `Set`, `Map`, `RegExp`, `undefined`), `RpcFile` schema, multipart parser with `maxUploadBytes` cap |
-| `src/procedure.ts` | Contract-first Effect v4 builder (`rpc`, `.input()`, optional `.output()`, `.errors()`, `.use(Layer \| Effect)`, `.handler()`), nested `router()`, `RpcRequest`, `EntityPoolCollector` |
-| `src/handler.ts` | Web-Standard Fetch handler (`createRpcHandler`) — `POST /rpc/<path>`, `POST /rpc/__batch` (1-fiber concurrent fan-out), `GET /openapi.json`, defect redaction |
-| `src/openapi.ts` | OpenAPI 3.1.0 generator from Effect v4 Schemas (`Schema.toJsonSchemaDocument` + AST binary detection, zero regex heuristics) |
-| `src/client.ts` | Type-only `createRpcClient<AppRouter>()` with Promise + `.effect()` calls, automatic multipart upload switching, `$batch()`, and `onEntities` hydration hook |
-| `src/tanstack.ts` | Drop-in TanStack Query v5 proxy (`createTanStackQueryUtils`) with `.queryOptions()`, `.mutationOptions()`, `.key()`, composable `inProject` interceptors, and `prefetchDiff()` |
+## Install
 
-## Quickstart
+```bash
+npm install effect-auto-rpc effect
+# or
+bun add effect-auto-rpc effect
+```
+
+Requires `effect@^4.0.5`.
+
+## Usage
+
+### 1. Define a router & Fetch handler (server)
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect"
-import {
-  EntityPoolCollector,
-  RpcRequest,
-  createRpcClient,
-  createRpcHandler,
-  createTanStackQueryUtils,
-  inProject,
-  router,
-  rpc
-} from "effect-auto-rpc"
+import { EntityPoolCollector, RpcRequest, createRpcHandler, router, rpc } from "effect-auto-rpc"
 
 class CurrentUser extends Context.Service<CurrentUser, { readonly id: string }>()("app/CurrentUser") {}
 
@@ -38,7 +38,6 @@ class UnauthorizedError extends Schema.TaggedError<UnauthorizedError>()("Unautho
   static readonly httpStatus = 401
 }
 
-// Pure Effect Layer middleware — runs in the SAME fiber as the handler (zero runPromise ping-pong!)
 const authMiddleware = Layer.effect(
   CurrentUser,
   Effect.gen(function* () {
@@ -64,52 +63,84 @@ export const appRouter = router({
         return record
       })
     )
+  },
+  tasks: {
+    list: authed
+      .input(Schema.Struct({ projectId: Schema.String }))
+      .handler(({ projectId }) => Effect.succeed([{ id: "t1", projectId, done: false }]))
   }
 })
 
 export type AppRouter = typeof appRouter
 
-// Server (Bun / Cloudflare Workers / Node / Hono / Meow)
-const handler = createRpcHandler(appRouter, { prefix: "/rpc" })
+// Mount in Bun.serve, Cloudflare Workers, Hono, Next.js, etc.
+export const handler = createRpcHandler(appRouter, { prefix: "/rpc" })
+```
 
-// Client (imports `type AppRouter` only — zero server code in browser bundle)
+### 2. Call it from a typed client (browser / server)
+
+Import `type AppRouter` only — zero server code enters your browser bundle:
+
+```ts
+import { createRpcClient, createTanStackQueryUtils, inProject } from "effect-auto-rpc"
+import type { AppRouter } from "./server"
+
 const client = createRpcClient<AppRouter>({
   url: "http://localhost:3000/rpc",
   headers: () => ({ authorization: "Bearer user_1" }),
   onEntities: (entities) => {
-    // Hydrate TanStack DB collections immediately
-    console.log("hydrated", entities.length)
+    // Hydrate normalized stores / TanStack DB collections automatically
+    console.log("hydrated", entities)
   }
 })
 
-// TanStack Query proxy with project scoping
-const api = createTanStackQueryUtils(client, {
-  interceptors: [inProject("proj_42")]
+// Direct Promise call (or client.users.me.effect() for Effect)
+const me = await client.users.me()
+
+// 1-fiber batching (single POST /rpc/__batch)
+const { results, entities } = await client.$batch({
+  me: client.users.me.$call(),
+  tasks: client.tasks.list.$call({ projectId: "proj_1" })
 })
-const opts = api.users.me.queryOptions()
+
+// TanStack Query v5 proxy
+const api = createTanStackQueryUtils(client, { interceptors: [inProject("proj_1")] })
+const queryOptions = api.tasks.list.queryOptions({ input: { projectId: "proj_1" }, staleTime: 30_000 })
 ```
 
-## Migrating from oRPC
-
-- **Wire compatibility**: Endpoints remain `POST /rpc/<router>/<proc>` speaking `{ json, meta }`. Existing webapps and Python SDKs talk to `effect-auto-rpc` without wire breakage.
-- **No `runPromise` ping-pong**: Replace oRPC `.middleware(({ context, next }) => runtime.runPromise(...))` with pure Effect `.use(Layer.effect(...))`. Every HTTP request runs in 1 fiber.
-- **Optional `.output()`**: Leave `.output()` off large read procedures to skip response validation overhead; attach `.output(Schema)` where strict response contracts are required.
-- **Native `File` uploads**: Use `RpcFile` (or `Schema.instanceOf(File)`) directly in `.input(Schema.Struct({ file: RpcFile, title: Schema.String }))`. Both runtime multipart parsing (`maxUploadBytes`) and OpenAPI 3.1 `format: binary` derive directly from the Schema AST.
-
-## `@tinyquery/ts` + `@meowkit/meow` Integration
+### 3. Native `File` uploads
 
 ```ts
-// Mount directly inside a @meowkit/meow or Web-Standard Fetch server:
-const rpcHandler = createRpcHandler(appRouter, {
-  prefix: "/rpc",
-  runtimeLayer: TinyQueryLiveLayer, // exposes RequestResolver.makeGrouped DB loaders
-  maxUploadBytes: 25 * 1024 * 1024
-})
+import { Effect, Schema } from "effect"
+import { RpcFile, rpc } from "effect-auto-rpc"
 
-// When the frontend calls `api.prefetchDiff(queryClient, { user, projects, tasks })`:
-// 1. Sends ONE POST /rpc/__batch request.
-// 2. effect-auto-rpc executes all 3 procedures concurrently inside ONE Effect fiber.
-// 3. @tinyquery/ts RequestResolver.makeGrouped collapses all DB lookups into 1 SQL RTT.
-// 4. EntityPoolCollector returns deduplicated `{ table, pk, record }[]` alongside `{ results }`
-//    to hydrate TanStack Query + TanStack DB in a single round-trip.
+const uploadAvatar = rpc
+  .input(Schema.Struct({ file: RpcFile, label: Schema.String }))
+  .handler(({ file, label }) => Effect.succeed({ name: file.name, size: file.size, label }))
 ```
+
+`createRpcClient` automatically switches to `multipart/form-data` whenever an input contains a `File`, and `GET /rpc/openapi.json` emits `format: binary`.
+
+## Runnable Example
+
+Run the self-contained end-to-end example (`examples/basic.ts` — server, typed client, lossless `Date`/`BigInt`, 1-fiber `$batch`, TanStack Query proxy, and OpenAPI 3.1):
+
+```bash
+bun install
+bun run example
+```
+
+## API Overview
+
+| Export | Purpose |
+| --- | --- |
+| `rpc`, `router` | Contract-first Effect v4 procedure builder (`.input()`, optional `.output()`, `.errors()`, `.use()`, `.handler()`) |
+| `createRpcHandler` | Web-Standard Fetch handler (`POST /rpc/<path>`, `POST /rpc/__batch`, `GET /rpc/openapi.json`) |
+| `createRpcClient` | Type-only Promise + `.effect()` client with `$batch()`, `$batchEffect()`, multipart uploads, and `onEntities` |
+| `createTanStackQueryUtils`, `inProject` | TanStack Query v5 proxy with `.queryOptions()`, `.mutationOptions()`, `.key()`, and `prefetchDiff()` |
+| `RpcRequest`, `EntityPoolCollector`, `RpcFile` | Request context service, entity hydration collector, and binary file schema |
+| `generateOpenApiDocument` | Direct OpenAPI 3.1.0 document generator from any router |
+
+## License
+
+MIT
