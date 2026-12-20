@@ -17,14 +17,17 @@ export interface EntityRecord {
   readonly table: string
   readonly pk: string | number
   readonly record: Readonly<Record<string, unknown>>
+  /** Optional mutation op for write-through `RETURNING` patching (`"upsert"` default, `"delete"` evicts PK). */
+  readonly op?: "upsert" | "delete" | undefined
 }
 
-/** Per-request deduplicating entity pool collector for TanStack DB / Cut Planner hydration. */
+/** Per-request deduplicating entity pool collector for TanStack DB / Cut Planner hydration & `RETURNING` write-through patching. */
 export class EntityPoolCollector extends Context.Service<
   EntityPoolCollector,
   {
     readonly add: (entity: EntityRecord) => Effect.Effect<void>
     readonly addMany: (entities: ReadonlyArray<EntityRecord>) => Effect.Effect<void>
+    readonly remove: (target: { readonly table: string; readonly pk: string | number }) => Effect.Effect<void>
     readonly drain: Effect.Effect<ReadonlyArray<EntityRecord>>
   }
 >()("effect-auto-rpc/EntityPoolCollector") {
@@ -41,6 +44,7 @@ export class EntityPoolCollector extends Context.Service<
     return EntityPoolCollector.of({
       add: (entity) => addMany([entity]),
       addMany,
+      remove: ({ table, pk }) => addMany([{ table, pk, op: "delete", record: {} }]),
       drain: Ref.get(store).pipe(Effect.map((m) => Array.from(m.values())))
     })
   })

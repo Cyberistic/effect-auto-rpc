@@ -972,4 +972,92 @@ describe("effect-auto-rpc", () => {
     expect(doc.components.schemas.ErrorCode).toBeDefined()
     expect(doc.info.version).toBe("2.0.0")
   })
+
+  it("v0.2.1: EntityPoolCollector.remove write-through + prefetchRouteDiff 0-HTTP warm hits & local entity resolution", async () => {
+    let httpCalls = 0
+    const r = router({
+      auth: { me: rpc.handler(() => Effect.succeed({ id: "u1", name: "Ada" })) },
+      exp: {
+        get: rpc.input(Schema.Struct({ id: Schema.String })).handler(({ id }) => Effect.succeed({ id, title: `Exp ${id}` })),
+        runs: rpc.input(Schema.Struct({ expId: Schema.String })).handler(({ expId }) => Effect.succeed([{ id: `run_${expId}` }])),
+        remove: rpc.input(Schema.Struct({ id: Schema.String })).handler(
+          Effect.fn("exp.remove")(function* ({ id }) {
+            const pool = yield* EntityPoolCollector
+            yield* pool.remove({ table: "experiments", pk: id })
+            return { deleted: id }
+          })
+        )
+      }
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const sideband: Array<EntityRecord> = []
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: async (input, init) => {
+        httpCalls += 1
+        return handler(new Request(input, init))
+      },
+      onEntities: (e) => { sideband.push(...e) }
+    })
+    const utils = createTanStackQueryUtils(client, { onEntities: (e) => { sideband.push(...e) } })
+
+    const qcStore = new Map<string, { data: unknown; updatedAt: number }>()
+    const keyStr = (k: ReadonlyArray<unknown>) => JSON.stringify(k)
+    const qc: QueryClientLike = {
+      setQueryData(qk, v) { qcStore.set(keyStr(qk), { data: v, updatedAt: 1_000 }) },
+      getQueryData(qk) { return qcStore.get(keyStr(qk))?.data },
+      getQueryState(qk) {
+        const entry = qcStore.get(keyStr(qk))
+        return entry ? { dataUpdatedAt: entry.updatedAt, isInvalidated: false } : undefined
+      }
+    }
+
+    // 1. Seed `auth.me` in queryClient + local entity pool has `exp_42` from list page
+    qc.setQueryData(utils.auth.me.key(), { id: "u1", name: "Ada" })
+    const localEntities = new Map<string, unknown>([["experiments:exp_42", { id: "exp_42", title: "Cached Exp 42" }]])
+
+    // 2. Navigate to /experiments/exp_42: auth.me is a queryClient hit, exp.get is a local entity hit -> ONLY exp.runs goes over HTTP!
+    const nav = await utils.prefetchRouteDiff(
+      qc,
+      {
+        me: utils.auth.me.$call(),
+        detail: utils.exp.get.$call({ id: "exp_42" }),
+        runs: utils.exp.runs.$call({ expId: "exp_42" })
+      },
+      {
+        nowMs: 5_000,
+        staleTimeMs: 30_000,
+        resolveLocal: (_id, d) =>
+          d.path === "exp/get" ? localEntities.get(`experiments:${(d.input as { id: string }).id}`) : undefined
+      }
+    )
+    expect(httpCalls).toBe(1)
+    expect([...nav.cacheHitKeys].sort()).toEqual(["detail", "me"])
+    expect(nav.fetchedKeys).toEqual(["runs"])
+    expect(nav.results).toEqual({
+      me: { id: "u1", name: "Ada" },
+      detail: { id: "exp_42", title: "Cached Exp 42" },
+      runs: [{ id: "run_exp_42" }]
+    })
+
+    // 3. Second visit within staleTime -> 0 HTTP requests!
+    const warm = await utils.prefetchRouteDiff(
+      qc,
+      {
+        me: utils.auth.me.$call(),
+        detail: utils.exp.get.$call({ id: "exp_42" }),
+        runs: utils.exp.runs.$call({ expId: "exp_42" })
+      },
+      { nowMs: 10_000, staleTimeMs: 30_000 }
+    )
+    expect(httpCalls).toBe(1) // STILL 1 — zero new HTTP!
+    expect(warm.fetchedKeys).toEqual([])
+    expect(warm.cacheHitKeys).toHaveLength(3)
+
+    // 4. Write-through delete via EntityPoolCollector.remove emits `{ table, pk, op: "delete" }`
+    await client.exp.remove({ id: "exp_42" })
+    expect(sideband).toContainEqual({ table: "experiments", pk: "exp_42", op: "delete", record: {} })
+
+    await handler.dispose()
+  })
 })

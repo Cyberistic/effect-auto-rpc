@@ -13,9 +13,26 @@ export interface TanStackQueryUtilsOptions {
   readonly interceptors?: ReadonlyArray<TanStackInterceptor> | undefined
   readonly onEntities?: ((entities: ReadonlyArray<EntityRecord>) => void | Promise<void>) | undefined
 }
+export interface QueryStateLike {
+  readonly dataUpdatedAt?: number | undefined
+  readonly isInvalidated?: boolean | undefined
+}
 export interface QueryClientLike {
   setQueryData(queryKey: ReadonlyArray<unknown>, updater: unknown): unknown
   getQueryData?(queryKey: ReadonlyArray<unknown>): unknown
+  getQueryState?(queryKey: ReadonlyArray<unknown>): QueryStateLike | undefined
+}
+export interface PrefetchRouteDiffOptions extends RpcCallOptions {
+  /** Treat cached entries younger than `staleTimeMs` as fresh hits and skip fetching them (default `30_000`). */
+  readonly staleTimeMs?: number | undefined
+  /** Optional clock override for deterministic tests. */
+  readonly nowMs?: number | undefined
+  /** Optional local entity/semantic resolver (e.g. TanStack DB or `SemanticSetCache`) to satisfy calls in 0 ms without HTTP. */
+  readonly resolveLocal?: (id: string, descriptor: RpcBatchDescriptor<any>) => unknown | undefined
+}
+export interface PrefetchRouteDiffOutcome<T> extends RpcBatchOutcome<T> {
+  readonly fetchedKeys: ReadonlyArray<string>
+  readonly cacheHitKeys: ReadonlyArray<string>
 }
 export interface TanStackQueryFunctionContext<TPageParam = unknown> {
   readonly signal?: AbortSignal | undefined
@@ -72,6 +89,16 @@ export type TanStackQueryUtils<R extends Router> = TanStackRouterUtils<R> & {
     calls: T,
     options?: RpcCallOptions
   ) => Promise<RpcBatchOutcome<RpcBatchResults<T>>>
+  /**
+   * Client-side diff navigation & hover prefetch: drops every fresh `queryClient` hit and
+   * local entity/semantic hit before touching the network, packing ONLY misses into 1 `/__batch`
+   * request (with `AbortSignal` canceling the server Effect fiber on hover-out!).
+   */
+  readonly prefetchRouteDiff: <const T extends Record<string, RpcBatchDescriptor<any>>>(
+    queryClient: QueryClientLike,
+    calls: T,
+    options?: PrefetchRouteDiffOptions
+  ) => Promise<PrefetchRouteDiffOutcome<RpcBatchResults<T>>>
 }
 
 /** Project-scoping interceptor: prefixes keys with `["project", projectId]`, sets `x-project-id`, and optionally injects `projectId`. */
@@ -137,6 +164,65 @@ export const createTanStackQueryUtils = <TRouter extends Router>(
             }
             if (outcome.entities.length > 0 && options.onEntities) await options.onEntities(outcome.entities)
             return outcome
+          }
+        }
+        if (segments.length === 0 && prop === "prefetchRouteDiff") {
+          return async (queryClient: QueryClientLike, calls: Record<string, RpcBatchDescriptor<any>>, callOpts?: PrefetchRouteDiffOptions) => {
+            const staleTimeMs = callOpts?.staleTimeMs ?? 30_000
+            const now = callOpts?.nowMs ?? Date.now()
+            const missedCalls: Record<string, RpcBatchDescriptor<any>> = {}
+            const missedKeys = new Map<string, ReadonlyArray<unknown>>()
+            const mergedHeaders: Record<string, string> = {}
+            const results: Record<string, unknown> = {}
+            const cacheHitKeys: Array<string> = []
+            const fetchedKeys: Array<string> = []
+
+            for (const [id, d] of Object.entries(calls)) {
+              const segs = d.path.split("/")
+              const ctx = runInterceptors(interceptors, segs, d.input)
+              const qk = buildKey(ctx.keyPrefix, segs, ctx.input)
+
+              const existing = queryClient.getQueryData?.(qk)
+              const state = queryClient.getQueryState?.(qk)
+              const isFresh =
+                existing !== undefined &&
+                state?.isInvalidated !== true &&
+                (state?.dataUpdatedAt === undefined || now - state.dataUpdatedAt < staleTimeMs)
+
+              if (isFresh) {
+                results[id] = existing
+                cacheHitKeys.push(id)
+                continue
+              }
+
+              const localHit = callOpts?.resolveLocal?.(id, d)
+              if (localHit !== undefined) {
+                results[id] = localHit
+                queryClient.setQueryData(qk, localHit)
+                cacheHitKeys.push(id)
+                continue
+              }
+
+              Object.assign(mergedHeaders, ctx.headers)
+              missedKeys.set(id, qk)
+              missedCalls[id] = { _tag: "RpcBatchDescriptor", path: d.path, input: ctx.input }
+              fetchedKeys.push(id)
+            }
+
+            if (fetchedKeys.length === 0) {
+              return { results, entities: [], fetchedKeys, cacheHitKeys }
+            }
+
+            const headers = new Headers(mergedHeaders)
+            if (callOpts?.headers !== undefined) new Headers(callOpts.headers).forEach((v, k) => headers.set(k, v))
+            const outcome = await client.$batch(missedCalls, { ...callOpts, headers })
+            for (const [id, value] of Object.entries(outcome.results)) {
+              results[id] = value
+              const key = missedKeys.get(id)
+              if (key !== undefined) queryClient.setQueryData(key, value)
+            }
+            if (outcome.entities.length > 0 && options.onEntities) await options.onEntities(outcome.entities)
+            return { results, entities: outcome.entities, fetchedKeys, cacheHitKeys }
           }
         }
         if (prop === "key" || prop === "queryKey") {
