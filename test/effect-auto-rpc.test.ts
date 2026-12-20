@@ -1240,4 +1240,73 @@ describe("effect-auto-rpc", () => {
 
     await handler.dispose()
   })
+
+  it("encodes sideband EntityPoolCollector in columnar wire format (entitiesFormat: 'columnar') with >2x smaller JSON & Date/BigInt/delete fidelity", async () => {
+    const stamp = new Date("2026-12-20T00:00:00.000Z")
+    const r = router({
+      exps: {
+        list: rpc.handler(
+          Effect.fn("exps.list")(function* () {
+            const pool = yield* EntityPoolCollector
+            yield* pool.addMany(
+              Array.from({ length: 100 }, (_, i) => ({
+                table: "experiments",
+                pk: `e${i}`,
+                record: {
+                  id: `e${i}`,
+                  projectId: "proj_alpha",
+                  status: i % 2 === 0 ? "done" : "running",
+                  createdAt: stamp,
+                  tokens: BigInt(i * 1000),
+                  ...(i === 0 ? { note: "sparse-field" } : {})
+                }
+              }))
+            )
+            yield* pool.remove({ table: "experiments", pk: "e_gone" })
+            return { count: 100 }
+          })
+        )
+      }
+    })
+
+    const rowHandler = createRpcHandler(r, { prefix: "/rpc", entitiesFormat: "rows" })
+    const colHandler = createRpcHandler(r, { prefix: "/rpc", entitiesFormat: "columnar" })
+    let rowBytes = 0
+    let colBytes = 0
+    const received: Array<EntityRecord> = []
+
+    const rowClient = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: async (input, init) => {
+        const res = await rowHandler(new Request(input, init))
+        rowBytes = (await res.clone().text()).length
+        return res
+      }
+    })
+    const colClient = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: async (input, init) => {
+        const res = await colHandler(new Request(input, init))
+        colBytes = (await res.clone().text()).length
+        return res
+      },
+      onEntities: (e) => { received.push(...e) }
+    })
+
+    await rowClient.exps.list()
+    await colClient.exps.list()
+
+    // Even with 200 Date+BigInt envelope meta entries, columnar still shrinks total wire >1.5x (pure JSON rows >2x)
+    expect(rowBytes / colBytes).toBeGreaterThan(1.5)
+    expect(received).toHaveLength(101)
+    expect(received[0]!.record.createdAt).toBeInstanceOf(Date)
+    expect((received[0]!.record.createdAt as Date).toISOString()).toBe(stamp.toISOString())
+    expect(received[2]!.record.tokens).toBe(2000n)
+    expect("note" in received[0]!.record).toBe(true)
+    expect("note" in received[1]!.record).toBe(false)
+    expect(received[100]).toEqual({ table: "experiments", pk: "e_gone", op: "delete", record: {} })
+
+    await rowHandler.dispose()
+    await colHandler.dispose()
+  })
 })

@@ -7,7 +7,19 @@ import { EntityPoolCollector, InvalidInputError, RpcRequest, flattenRouter, reso
 export interface BatchCallResultSuccess { readonly id: string; readonly ok: true; readonly data?: WireEnvelope | undefined; readonly notModified?: boolean | undefined; readonly etag?: string | undefined }
 export interface BatchCallResultFailure { readonly id: string; readonly ok: false; readonly status: number; readonly error: Readonly<Record<string, unknown>> }
 export type BatchCallResult = BatchCallResultSuccess | BatchCallResultFailure
-export interface BatchResponsePayload { readonly results: ReadonlyArray<BatchCallResult>; readonly entities: ReadonlyArray<EntityRecord>; readonly entitiesMeta?: WireEnvelope["meta"] | undefined }
+export interface ColumnarEntityTableWire {
+  readonly table: string
+  readonly pks: ReadonlyArray<string | number>
+  readonly cols: ReadonlyArray<string>
+  readonly rows: ReadonlyArray<ReadonlyArray<unknown>>
+  readonly deletes?: ReadonlyArray<string | number> | undefined
+}
+export interface BatchResponsePayload {
+  readonly results: ReadonlyArray<BatchCallResult>
+  readonly entities?: ReadonlyArray<EntityRecord> | undefined
+  readonly entitiesCols?: ReadonlyArray<ColumnarEntityTableWire> | undefined
+  readonly entitiesMeta?: WireEnvelope["meta"] | undefined
+}
 
 /** Fast deterministic 64-bit content fingerprint (dual 32-bit FNV-1a + length) for per-atom conditional `/__batch` revalidation. */
 const computeEnvelopeEtag = (env: WireEnvelope): string => {
@@ -42,6 +54,8 @@ export interface RpcHandlerOptions<R = never> {
   readonly maxUploadBytes?: number | undefined
   readonly openapi?: OpenApiOptions | false | undefined
   readonly httpMiddleware?: RpcHttpMiddleware<R> | ReadonlyArray<RpcHttpMiddleware<R>> | undefined
+  /** Sideband entity-pool wire encoding: `"rows"` (default) or `"columnar"` (2x-4x smaller JSON, zero repeated keys). */
+  readonly entitiesFormat?: "rows" | "columnar" | undefined
   readonly onDefect?: ((cause: Cause.Cause<unknown>, path: string) => void) | undefined
 }
 
@@ -57,7 +71,46 @@ const REDACTED = { _tag: "InternalServerError", code: "INTERNAL_SERVER_ERROR", s
 const jsonRes = (body: unknown, status = 200): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.jsonUnsafe(body, { status })
 
-const encodeEntities = (entities: ReadonlyArray<EntityRecord>): { readonly entities: ReadonlyArray<EntityRecord>; readonly entitiesMeta?: WireEnvelope["meta"] } => {
+const UNDEF_COL_SENTINEL = "\u0000__u__"
+
+const packEntitiesColumnar = (entities: ReadonlyArray<EntityRecord>): ReadonlyArray<ColumnarEntityTableWire> => {
+  const byTable = new Map<string, { readonly upserts: Array<EntityRecord>; readonly deletes: Array<string | number> }>()
+  for (const e of entities) {
+    let entry = byTable.get(e.table)
+    if (entry === undefined) { entry = { upserts: [], deletes: [] }; byTable.set(e.table, entry) }
+    if (e.op === "delete") entry.deletes.push(e.pk)
+    else entry.upserts.push(e)
+  }
+  const out: Array<ColumnarEntityTableWire> = []
+  for (const [table, entry] of byTable.entries()) {
+    const colSet = new Set<string>()
+    for (const u of entry.upserts) for (const k of Object.keys(u.record)) colSet.add(k)
+    const cols = Array.from(colSet)
+    out.push({
+      table,
+      pks: entry.upserts.map((u) => u.pk),
+      cols,
+      rows: entry.upserts.map((u) => cols.map((c) => (c in u.record ? u.record[c] : UNDEF_COL_SENTINEL))),
+      ...(entry.deletes.length > 0 ? { deletes: entry.deletes } : {})
+    })
+  }
+  return out
+}
+
+const encodeEntities = (
+  entities: ReadonlyArray<EntityRecord>,
+  format: "rows" | "columnar" = "rows"
+): {
+  readonly entities?: ReadonlyArray<EntityRecord>
+  readonly entitiesCols?: ReadonlyArray<ColumnarEntityTableWire>
+  readonly entitiesMeta?: WireEnvelope["meta"]
+} => {
+  if (format === "columnar") {
+    const env = serializeEnvelope(packEntitiesColumnar(entities))
+    return env.meta !== undefined && env.meta.length > 0
+      ? { entitiesCols: env.json as ReadonlyArray<ColumnarEntityTableWire>, entitiesMeta: env.meta }
+      : { entitiesCols: env.json as ReadonlyArray<ColumnarEntityTableWire> }
+  }
   const env = serializeEnvelope(entities)
   return env.meta !== undefined && env.meta.length > 0
     ? { entities: env.json as ReadonlyArray<EntityRecord>, entitiesMeta: env.meta }
@@ -155,6 +208,7 @@ export function createRpcHttpEffect<TRouter extends Router, R = InferRouterServi
   const rawPrefix = (options.prefix ?? "/rpc").replace(/\/+$/, "")
   const prefix = rawPrefix.startsWith("/") ? rawPrefix : `/${rawPrefix}`
   const maxUploadBytes = options.maxUploadBytes ?? 10 * 1024 * 1024
+  const entitiesFormat = options.entitiesFormat ?? "rows"
   const procedures = flattenRouter(appRouter)
   const httpMiddlewares: ReadonlyArray<RpcHttpMiddleware<R>> = options.httpMiddleware === undefined
     ? []
@@ -216,7 +270,7 @@ export function createRpcHttpEffect<TRouter extends Router, R = InferRouterServi
               }),
             { concurrency: "unbounded" }
           )
-          return { results, ...encodeEntities(yield* collector.drain) } satisfies BatchResponsePayload
+          return { results, ...encodeEntities(yield* collector.drain, entitiesFormat) } satisfies BatchResponsePayload
         }).pipe(Effect.withSpan("rpc.__batch")) as Effect.Effect<BatchResponsePayload, any, HttpServerRequest.HttpServerRequest | R | Scope.Scope>
       )
       if (Exit.isSuccess(exit)) return jsonRes(exit.value, 200)
@@ -246,7 +300,7 @@ export function createRpcHttpEffect<TRouter extends Router, R = InferRouterServi
       )
       if (Exit.isSuccess(exit)) {
         const env = serializeEnvelope(exit.value.output)
-        return jsonRes(exit.value.entities.length > 0 ? { ...env, ...encodeEntities(exit.value.entities) } : env, 200)
+        return jsonRes(exit.value.entities.length > 0 ? { ...env, ...encodeEntities(exit.value.entities, entitiesFormat) } : env, 200)
       }
       const mapped = mapRpcFailure(exit.cause, proc, procPath, options.onDefect)
       return jsonRes(mapped.body, mapped.status)

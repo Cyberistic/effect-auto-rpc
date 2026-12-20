@@ -1,7 +1,7 @@
 import { Effect, Predicate as P, Schema } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
 import { containsFile, deserializeEnvelope, encodeMultipartBody, serializeEnvelope, type WireEnvelope } from "./envelope.ts"
-import type { BatchResponsePayload } from "./handler.ts"
+import type { BatchResponsePayload, ColumnarEntityTableWire } from "./handler.ts"
 import type { AnyProcedure, EntityRecord, InferProcedureError, InferProcedureInput, InferProcedureOutput, Router } from "./procedure.ts"
 
 /** Client-side transport/unknown RPC failure carrying HTTP status, remote `_tag`, and structured error data. */
@@ -123,10 +123,34 @@ const wrapNetworkError = (path: string) => (cause: unknown): unknown =>
     ? cause
     : new RpcClientError({ status: 0, code: "NETWORK_ERROR", message: cause instanceof Error ? cause.message : String(cause), data: cause, path })
 
-const decodeEntities = (raw: unknown, meta: unknown): ReadonlyArray<EntityRecord> =>
-  Array.isArray(raw)
-    ? (Array.isArray(meta) && meta.length > 0 ? deserializeEnvelope({ json: raw, meta: meta as WireEnvelope["meta"] }) : raw) as ReadonlyArray<EntityRecord>
+const UNDEF_COL_SENTINEL = "\u0000__u__"
+
+const unpackEntitiesColumnar = (tables: ReadonlyArray<ColumnarEntityTableWire>): ReadonlyArray<EntityRecord> => {
+  const out: Array<EntityRecord> = []
+  for (const tbl of tables) {
+    for (let i = 0; i < tbl.pks.length; i += 1) {
+      const row = tbl.rows[i]!
+      const record: Record<string, unknown> = {}
+      for (let c = 0; c < tbl.cols.length; c += 1) {
+        const v = row[c]
+        if (v !== UNDEF_COL_SENTINEL) record[tbl.cols[c]!] = v
+      }
+      out.push({ table: tbl.table, pk: tbl.pks[i]!, record })
+    }
+    for (const delPk of tbl.deletes ?? []) out.push({ table: tbl.table, pk: delPk, op: "delete", record: {} })
+  }
+  return out
+}
+
+const decodeEntities = (rawRows: unknown, meta: unknown, rawCols?: unknown): ReadonlyArray<EntityRecord> => {
+  if (Array.isArray(rawCols)) {
+    const decoded = (Array.isArray(meta) && meta.length > 0 ? deserializeEnvelope({ json: rawCols, meta: meta as WireEnvelope["meta"] }) : rawCols) as ReadonlyArray<ColumnarEntityTableWire>
+    return unpackEntitiesColumnar(decoded)
+  }
+  return Array.isArray(rawRows)
+    ? (Array.isArray(meta) && meta.length > 0 ? deserializeEnvelope({ json: rawRows, meta: meta as WireEnvelope["meta"] }) : rawRows) as ReadonlyArray<EntityRecord>
     : []
+}
 
 const headerKey = (headers: Headers): string =>
   Array.from(headers.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join("\n")
@@ -207,7 +231,7 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     const payload = await parseResponseJson(res)
     if (!res.ok) throw reviveRemoteError(res.status, "__batch", payload)
     const batch = payload as BatchResponsePayload
-    const entities = decodeEntities(batch.entities, batch.entitiesMeta)
+    const entities = decodeEntities(batch.entities, batch.entitiesMeta, batch.entitiesCols)
     if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
     const out = new Map<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>()
     for (const item of batch.results) {
@@ -330,7 +354,7 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
         if (!res.ok) throw reviveRemoteError(res.status, path, payload)
         if (P.isObject(payload)) {
           const rec = payload as Record<string, unknown>
-          const entities = decodeEntities(rec.entities, rec.entitiesMeta)
+          const entities = decodeEntities(rec.entities, rec.entitiesMeta, rec.entitiesCols)
           if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
           if ("json" in rec) return deserializeEnvelope(rec as unknown as WireEnvelope)
         }
@@ -429,7 +453,7 @@ export const createEffectHttpClient = <TRouter extends Router>(
       if (res.status < 200 || res.status >= 300) return yield* Effect.fail(reviveRemoteError(res.status, path, payload))
       if (P.isObject(payload)) {
         const rec = payload as Record<string, unknown>
-        yield* handleEntities(decodeEntities(rec.entities, rec.entitiesMeta))
+        yield* handleEntities(decodeEntities(rec.entities, rec.entitiesMeta, rec.entitiesCols))
         if ("json" in rec) return deserializeEnvelope(rec as unknown as WireEnvelope)
       }
       return payload
@@ -461,7 +485,7 @@ export const createEffectHttpClient = <TRouter extends Router>(
       const payload = text.trim().length > 0 ? (JSON.parse(text) as unknown) : undefined
       if (res.status < 200 || res.status >= 300) return yield* Effect.fail(reviveRemoteError(res.status, "__batch", payload) as RpcClientError)
       const batch = payload as BatchResponsePayload
-      const entities = decodeEntities(batch.entities, batch.entitiesMeta)
+      const entities = decodeEntities(batch.entities, batch.entitiesMeta, batch.entitiesCols)
       yield* handleEntities(entities)
       const results: Record<string, unknown> = {}
       for (const item of batch.results) {
