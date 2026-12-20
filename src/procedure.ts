@@ -1,9 +1,16 @@
-import { Context, Effect, Layer, Option, Predicate as P, Ref, Schema } from "effect"
+import { Context, Effect, Layer, Option, Predicate as P, Ref, Schema, SchemaAST } from "effect"
+import type { HttpServerRequest } from "effect/http"
 
-/** Per-request HTTP metadata automatically provided inside every RPC request fiber. */
+/** Per-request HTTP & procedure metadata automatically provided inside every RPC request fiber. */
 export class RpcRequest extends Context.Service<
   RpcRequest,
-  { readonly request: Request; readonly headers: Headers; readonly path: string; readonly viewerId: Option.Option<string> }
+  {
+    readonly request: Request
+    readonly headers: Headers
+    readonly path: string
+    readonly viewerId: Option.Option<string>
+    readonly annotations: Context.Context<never>
+  }
 >()("effect-auto-rpc/RpcRequest") {}
 
 export interface EntityRecord {
@@ -41,7 +48,7 @@ export class EntityPoolCollector extends Context.Service<
   static readonly layer: Layer.Layer<EntityPoolCollector> = Layer.effect(EntityPoolCollector, EntityPoolCollector.make)
 }
 
-export type BuiltinRpcServices = RpcRequest | EntityPoolCollector
+export type BuiltinRpcServices = RpcRequest | EntityPoolCollector | HttpServerRequest.HttpServerRequest
 
 export class InvalidInputError extends Schema.TaggedError<InvalidInputError>()("InvalidInputError", { message: Schema.String }) {
   static readonly httpStatus = 400
@@ -51,6 +58,8 @@ export interface RpcProcedureMeta {
   readonly summary?: string | undefined
   readonly description?: string | undefined
   readonly tags?: ReadonlyArray<string> | undefined
+  readonly deprecated?: boolean | undefined
+  readonly extensions?: Readonly<Record<string, unknown>> | undefined
 }
 export interface RpcErrorSpec<S extends Schema.Top = Schema.Top> { readonly schema: S; readonly status: number; readonly tag?: string | undefined }
 export type RpcErrorInput = Schema.Top | RpcErrorSpec
@@ -58,14 +67,39 @@ export interface RegisteredRpcError { readonly tag: string; readonly schema: Sch
 
 export const httpError = <S extends Schema.Top>(schema: S, status: number): RpcErrorSpec<S> => ({ schema, status })
 
+/** Read HTTP status from Effect v4 `HttpApiSchema.status(code)` annotations (`ast.context.annotations` / `ast.annotations`) or `static readonly httpStatus`. */
+export const resolveErrorHttpStatus = (schema: Schema.Top, fallback = 400): number => {
+  const keyAnn = (schema.ast as { readonly context?: { readonly annotations?: { readonly httpApiStatus?: unknown } } }).context?.annotations?.httpApiStatus
+  if (P.isNumber(keyAnn)) return keyAnn
+  const ann = SchemaAST.resolve(schema.ast) as { readonly httpApiStatus?: unknown } | undefined
+  if (P.isNumber(ann?.httpApiStatus)) return ann.httpApiStatus
+  const direct = (schema.ast.annotations as { readonly httpApiStatus?: unknown } | undefined)?.httpApiStatus
+  if (P.isNumber(direct)) return direct
+  const staticStatus = (schema as { httpStatus?: unknown }).httpStatus
+  return P.isNumber(staticStatus) ? staticStatus : fallback
+}
+
 type ExtractErrorType<T> = T extends RpcErrorSpec<infer S> ? S["Type"] : T extends Schema.Top ? T["Type"] : never
 type ExtractErrorsFromInput<T> = T extends ReadonlyArray<RpcErrorInput>
   ? ExtractErrorType<T[number]>
   : T extends Readonly<Record<string, RpcErrorInput>> ? ExtractErrorType<T[keyof T]> : never
 
+export interface RpcWrapContext<Input = unknown> {
+  readonly path: string
+  readonly input: Input
+  readonly annotations: Context.Context<never>
+}
+
+/** Composable around-middleware wrapping handler execution (provide services, short-circuit, capture output, or map/recover errors). */
+export type RpcWrapMiddleware<Input = any, Provides = never, ME = never, MR = never> = (
+  next: Effect.Effect<any, any, Provides>,
+  ctx: RpcWrapContext<Input>
+) => Effect.Effect<any, ME, MR>
+
 export type RpcMiddlewareEntry =
   | { readonly kind: "layer"; readonly layer: Layer.Layer<any, any, any> }
   | { readonly kind: "effect"; readonly effect: Effect.Effect<unknown, any, any> }
+  | { readonly kind: "wrap"; readonly wrap: RpcWrapMiddleware<any, any, any, any> }
 
 export interface Procedure<Input = any, Output = any, Errors = any, Services = any> {
   readonly _tag: "EffectAutoRpcProcedure"
@@ -74,7 +108,8 @@ export interface Procedure<Input = any, Output = any, Errors = any, Services = a
   readonly errors: ReadonlyMap<string, RegisteredRpcError>
   readonly middlewares: ReadonlyArray<RpcMiddlewareEntry>
   readonly meta: RpcProcedureMeta
-  readonly execute: (input: Input) => Effect.Effect<Output, Errors, Services | BuiltinRpcServices>
+  readonly annotations: Context.Context<never>
+  readonly execute: (input: Input, path?: string) => Effect.Effect<Output, Errors, Services | BuiltinRpcServices>
   readonly _types?: { readonly input: Input; readonly output: Output; readonly errors: Errors; readonly services: Services }
 }
 
@@ -100,8 +135,7 @@ const normalizeErrorInputs = (
   (Array.isArray(input) ? input.map((v) => [undefined, v] as const) : Object.entries(input)).map(([key, item]) => {
     const spec = isErrorSpec(item) ? item : undefined
     const schema = spec ? spec.schema : (item as Schema.Top)
-    const staticStatus = (schema as { httpStatus?: unknown }).httpStatus
-    const status = spec ? spec.status : P.isNumber(staticStatus) ? staticStatus : 400
+    const status = spec ? spec.status : resolveErrorHttpStatus(schema, 400)
     return { tag: spec?.tag ?? extractErrorTag(schema, key), schema, status }
   })
 
@@ -111,22 +145,33 @@ interface BuilderState {
   readonly errors: ReadonlyMap<string, RegisteredRpcError>
   readonly middlewares: ReadonlyArray<RpcMiddlewareEntry>
   readonly meta: RpcProcedureMeta
+  readonly annotations: Context.Context<never>
 }
 
 export interface ProcedureBuilder<Input, Output, OutputLocked extends boolean, Errors, Provided, Required> {
   meta(meta: RpcProcedureMeta): ProcedureBuilder<Input, Output, OutputLocked, Errors, Provided, Required>
+  /** Attach any Effect v4 `Context.Service` / `Context.Reference` annotation (e.g. `OpenApi.Summary`, `OpenApi.Exclude`, or custom domain tags). */
+  annotate<I, S>(service: Context.Key<I, S>, value: S): ProcedureBuilder<Input, Output, OutputLocked, Errors, Provided, Required>
+  /** Merge an Effect `Context` of annotations onto this procedure. */
+  annotateContext<I>(context: Context.Context<I>): ProcedureBuilder<Input, Output, OutputLocked, Errors, Provided, Required>
   input<S extends Schema.Top>(schema: S): ProcedureBuilder<S["Type"], Output, OutputLocked, Errors, Provided, Required | Exclude<S["DecodingServices"], Provided | BuiltinRpcServices>>
   output<S extends Schema.Top>(schema: S): ProcedureBuilder<Input, S["Type"], true, Errors, Provided, Required | Exclude<S["DecodingServices"], Provided | BuiltinRpcServices>>
   errors<const Specs extends ReadonlyArray<RpcErrorInput> | Readonly<Record<string, RpcErrorInput>>>(specs: Specs): ProcedureBuilder<Input, Output, OutputLocked, Errors | ExtractErrorsFromInput<Specs>, Provided, Required>
   use<Provides, ME, MR>(middleware: Layer.Layer<Provides, ME, MR>): ProcedureBuilder<Input, Output, OutputLocked, Errors | ME, Provided | Provides, Required | Exclude<MR, Provided | BuiltinRpcServices>>
   use<ME, MR>(guard: Effect.Effect<unknown, ME, MR>): ProcedureBuilder<Input, Output, OutputLocked, Errors | ME, Provided, Required | Exclude<MR, Provided | BuiltinRpcServices>>
+  /** Around-middleware wrapping `next` (provide services, inspect/transform output, or map/recover failures). */
+  wrap<Provides = never, ME = never, MR = never>(
+    middleware: RpcWrapMiddleware<Input, Provides, ME, MR>
+  ): ProcedureBuilder<Input, Output, OutputLocked, Errors | ME, Provided | Provides, Required | Exclude<MR, Provided | BuiltinRpcServices>>
   handler<A extends OutputLocked extends true ? Output : unknown, E, R>(
     fn: (input: Input) => Effect.Effect<A, E, R>
   ): Procedure<Input, OutputLocked extends true ? Output : A, Errors | E, Required | Exclude<R, Provided | BuiltinRpcServices>>
 }
 
 const makeBuilder = <I, O, L extends boolean, E, P, R>(state: BuilderState): ProcedureBuilder<I, O, L, E, P, R> => ({
-  meta: (meta) => makeBuilder({ ...state, meta: { ...state.meta, ...meta } }),
+  meta: (meta) => makeBuilder({ ...state, meta: { ...state.meta, ...meta, extensions: meta.extensions ? { ...state.meta.extensions, ...meta.extensions } : state.meta.extensions } }),
+  annotate: (service, value) => makeBuilder({ ...state, annotations: Context.add(state.annotations, service as Context.Key<any, any>, value) as Context.Context<never> }),
+  annotateContext: (ctx) => makeBuilder({ ...state, annotations: Context.merge(state.annotations, ctx) as Context.Context<never> }),
   input: (schema) => makeBuilder({ ...state, inputSchema: Option.some(schema) }),
   output: (schema) => makeBuilder({ ...state, outputSchema: Option.some(schema) }),
   errors: (specs) => {
@@ -138,22 +183,28 @@ const makeBuilder = <I, O, L extends boolean, E, P, R>(state: BuilderState): Pro
     const entry: RpcMiddlewareEntry = Layer.isLayer(mw) ? { kind: "layer", layer: mw } : { kind: "effect", effect: mw }
     return makeBuilder({ ...state, middlewares: [...state.middlewares, entry] })
   },
+  wrap(middleware: RpcWrapMiddleware<any, any, any, any>): any {
+    return makeBuilder({ ...state, middlewares: [...state.middlewares, { kind: "wrap", wrap: middleware }] })
+  },
   handler(fn) {
     const validateOutput = Option.map(state.outputSchema, (s) => Schema.decodeUnknownEffect(Schema.toType(s)))
     return {
       _tag: "EffectAutoRpcProcedure",
       ...state,
-      execute: (input) => {
+      execute: (input, path = "anonymous") => {
         let program: Effect.Effect<any, any, any> = Effect.suspend(() => fn(input))
         if (Option.isSome(validateOutput)) {
           const check = validateOutput.value
           program = program.pipe(Effect.flatMap((res) => check(res).pipe(Effect.orDie)))
         }
+        const wrapCtx: RpcWrapContext<any> = { path, input, annotations: state.annotations }
         for (let i = state.middlewares.length - 1; i >= 0; i--) {
           const mw = state.middlewares[i]!
-          program = mw.kind === "layer" ? program.pipe(Effect.provide(mw.layer, { local: true })) : Effect.andThen(mw.effect, program)
+          if (mw.kind === "layer") program = program.pipe(Effect.provide(mw.layer, { local: true }))
+          else if (mw.kind === "effect") program = Effect.andThen(mw.effect, program)
+          else program = mw.wrap(program, wrapCtx)
         }
-        return program
+        return program.pipe(Effect.withSpan(`rpc.${path}`)) as Effect.Effect<any, any, any>
       }
     }
   }
@@ -165,7 +216,8 @@ export const rpc: ProcedureBuilder<void, unknown, false, never, never, never> = 
   outputSchema: Option.none(),
   errors: new Map(),
   middlewares: [],
-  meta: {}
+  meta: {},
+  annotations: Context.empty()
 })
 
 export const router = <const T extends Router>(definition: T): T => definition
@@ -193,6 +245,9 @@ export type InferRouterInputs<R extends Router> = {
 }
 export type InferRouterOutputs<R extends Router> = {
   readonly [K in keyof R]: R[K] extends AnyProcedure ? InferProcedureOutput<R[K]> : R[K] extends Router ? InferRouterOutputs<R[K]> : never
+}
+export type InferRouterErrors<R extends Router> = {
+  readonly [K in keyof R]: R[K] extends AnyProcedure ? InferProcedureError<R[K]> : R[K] extends Router ? InferRouterErrors<R[K]> : never
 }
 export type InferRouterServices<R extends Router> = {
   [K in keyof R]: R[K] extends AnyProcedure ? InferProcedureServices<R[K]> : R[K] extends Router ? InferRouterServices<R[K]> : never

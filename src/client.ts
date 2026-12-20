@@ -1,9 +1,10 @@
 import { Effect, Predicate as P, Schema } from "effect"
+import { HttpClient, HttpClientRequest } from "effect/http"
 import { containsFile, deserializeEnvelope, encodeMultipartBody, serializeEnvelope, type WireEnvelope } from "./envelope.ts"
 import type { BatchResponsePayload } from "./handler.ts"
 import type { AnyProcedure, EntityRecord, InferProcedureError, InferProcedureInput, InferProcedureOutput, Router } from "./procedure.ts"
 
-/** Typed client-side RPC failure carrying HTTP status, remote `_tag`, and structured error data. */
+/** Client-side transport/unknown RPC failure carrying HTTP status, remote `_tag`, and structured error data. */
 export class RpcClientError extends Schema.TaggedError<RpcClientError>()("RpcClientError", {
   status: Schema.Number,
   code: Schema.String,
@@ -19,12 +20,21 @@ export interface RpcCallOptions {
   readonly viewerId?: string | undefined
 }
 
+export interface RpcAutoBatchOptions {
+  /** Microtask/timer coalescing window in milliseconds (default `0`: coalesce within current tick). */
+  readonly windowMs?: number | undefined
+  /** Maximum number of calls per `/__batch` request (default `50`). */
+  readonly maxBatchSize?: number | undefined
+}
+
 export interface RpcClientOptions {
   readonly url: string
   readonly fetch?: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | undefined
   readonly headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>) | undefined
   readonly onEntities?: ((entities: ReadonlyArray<EntityRecord>) => void | Promise<void>) | undefined
   readonly viewerId?: string | (() => string | undefined) | undefined
+  /** Optional microtask/window auto-batching coalescing concurrent non-file calls into one `POST /__batch`. */
+  readonly batch?: boolean | RpcAutoBatchOptions | undefined
 }
 
 export interface RpcBatchDescriptor<Output = unknown> {
@@ -40,23 +50,24 @@ export interface RpcBatchOutcome<T> { readonly results: T; readonly entities: Re
 type OptionalCall<Input, Return> = [Input] extends [void | undefined] ? (input?: Input, options?: RpcCallOptions) => Return : (input: Input, options?: RpcCallOptions) => Return
 type OptionalDescriptor<Input, Output> = [Input] extends [void | undefined] ? (input?: Input) => RpcBatchDescriptor<Output> : (input: Input) => RpcBatchDescriptor<Output>
 
-export type RpcProcedureClient<Input, Output, _Errors = never> = OptionalCall<Input, Promise<Output>> & {
-  readonly effect: OptionalCall<Input, Effect.Effect<Output, RpcClientError>>
+/** Procedure client preserving the server's exact tagged error union `Errors` alongside `RpcClientError` for E2E `Effect.catchTag(...)`. */
+export type RpcProcedureClient<Input, Output, Errors = never, Req = never> = OptionalCall<Input, Promise<Output>> & {
+  readonly effect: OptionalCall<Input, Effect.Effect<Output, Errors | RpcClientError, Req>>
   readonly $call: OptionalDescriptor<Input, Output>
 }
-export type RpcRouterClient<R extends Router> = {
+export type RpcRouterClient<R extends Router, Req = never> = {
   readonly [K in keyof R]: R[K] extends AnyProcedure
-    ? RpcProcedureClient<InferProcedureInput<R[K]>, InferProcedureOutput<R[K]>, InferProcedureError<R[K]>>
-    : R[K] extends Router ? RpcRouterClient<R[K]> : never
+    ? RpcProcedureClient<InferProcedureInput<R[K]>, InferProcedureOutput<R[K]>, InferProcedureError<R[K]>, Req>
+    : R[K] extends Router ? RpcRouterClient<R[K], Req> : never
 }
-export type RpcClient<R extends Router> = RpcRouterClient<R> & {
+export type RpcClient<R extends Router, Req = never> = RpcRouterClient<R, Req> & {
   readonly $batch: {
     <const T extends Record<string, RpcBatchDescriptor<any>>>(calls: T, options?: RpcCallOptions): Promise<RpcBatchOutcome<RpcBatchResults<T>>>
     (calls: ReadonlyArray<RawBatchCall>, options?: RpcCallOptions): Promise<RpcBatchOutcome<Readonly<Record<string, unknown>>>>
   }
   readonly $batchEffect: {
-    <const T extends Record<string, RpcBatchDescriptor<any>>>(calls: T, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<RpcBatchResults<T>>, RpcClientError>
-    (calls: ReadonlyArray<RawBatchCall>, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<Readonly<Record<string, unknown>>>, RpcClientError>
+    <const T extends Record<string, RpcBatchDescriptor<any>>>(calls: T, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<RpcBatchResults<T>>, RpcClientError, Req>
+    (calls: ReadonlyArray<RawBatchCall>, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<Readonly<Record<string, unknown>>>, RpcClientError, Req>
   }
 }
 
@@ -66,9 +77,25 @@ const mergeHeaders = async (base: RpcClientOptions["headers"], override?: Header
   return headers
 }
 
-const toClientError = (status: number, path: string, payload: unknown): RpcClientError => {
+const FRAMEWORK_ERROR_TAGS = new Set([
+  "InternalServerError",
+  "NotFoundError",
+  "MethodNotAllowedError",
+  "InvalidInputError",
+  "InvalidEnvelopeError",
+  "PayloadTooLargeError"
+])
+
+/** Revive remote domain tagged errors so `Effect.catchTag("NotFoundError", ...)` works E2E on the client! */
+const reviveRemoteError = (status: number, path: string, payload: unknown): unknown => {
   const rec = P.isObject(payload) ? (payload as Record<string, unknown>) : undefined
   const remoteTag = rec && P.isString(rec._tag) ? rec._tag : undefined
+  if (remoteTag !== undefined && !FRAMEWORK_ERROR_TAGS.has(remoteTag)) {
+    return Object.assign(new Error(P.isString(rec?.message) ? rec.message : `RPC call '${path}' failed (${remoteTag})`), rec, {
+      _tag: remoteTag,
+      status
+    })
+  }
   const code = rec && P.isString(rec.code) ? rec.code : (remoteTag ?? `HTTP_${status}`)
   const message = rec && P.isString(rec.message) ? rec.message : `RPC call '${path}' failed (${code})`
   return new RpcClientError({ status, code, ...(remoteTag !== undefined ? { remoteTag } : {}), message, data: payload, path })
@@ -80,8 +107,10 @@ const parseResponseJson = async (res: Response): Promise<unknown> => {
   try { return JSON.parse(text) as unknown } catch { return text }
 }
 
-const wrapNetworkError = (path: string) => (cause: unknown): RpcClientError =>
-  cause instanceof RpcClientError
+const isTaggedError = (value: unknown): boolean => P.isObject(value) && P.isString((value as { _tag?: unknown })._tag)
+
+const wrapNetworkError = (path: string) => (cause: unknown): unknown =>
+  cause instanceof RpcClientError || isTaggedError(cause)
     ? cause
     : new RpcClientError({ status: 0, code: "NETWORK_ERROR", message: cause instanceof Error ? cause.message : String(cause), data: cause, path })
 
@@ -90,19 +119,105 @@ const decodeEntities = (raw: unknown, meta: unknown): ReadonlyArray<EntityRecord
     ? (Array.isArray(meta) && meta.length > 0 ? deserializeEnvelope({ json: raw, meta: meta as WireEnvelope["meta"] }) : raw) as ReadonlyArray<EntityRecord>
     : []
 
-/** Create a zero-overhead typed Effect + Promise RPC client for any `effect-auto-rpc` router. */
+const headerKey = (headers: Headers): string =>
+  Array.from(headers.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v}`).join("\n")
+
+interface PendingAutoBatchItem {
+  readonly id: string
+  readonly path: string
+  readonly input: unknown
+  readonly resolve: (value: unknown) => void
+  readonly reject: (err: unknown) => void
+}
+
+/** Create a zero-overhead typed Effect + Promise RPC client (with E2E tagged error revival and optional auto-batching). */
 export const createRpcClient = <TRouter extends Router>(options: RpcClientOptions): RpcClient<TRouter> => {
   const baseUrl = options.url.replace(/\/+$/, "")
   const fetchImpl = options.fetch ?? globalThis.fetch
   const getViewer = (override?: string) => override ?? (typeof options.viewerId === "function" ? options.viewerId() : options.viewerId)
+  const batchCfg: RpcAutoBatchOptions | undefined = options.batch === true ? {} : options.batch === false ? undefined : options.batch
 
-  const invokeSingle = (path: string, input: unknown, callOpts?: RpcCallOptions): Effect.Effect<unknown, RpcClientError> =>
+  let seq = 0
+  const pendingBuckets = new Map<string, { readonly headers: Headers; readonly viewerId: string | undefined; readonly items: Array<PendingAutoBatchItem>; scheduled: boolean }>()
+
+  const invokeBatchRaw = async (
+    rawCalls: ReadonlyArray<RawBatchCall>,
+    headers: Headers,
+    viewerId: string | undefined,
+    signal?: AbortSignal
+  ): Promise<{ readonly results: ReadonlyMap<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>; readonly entities: ReadonlyArray<EntityRecord> }> => {
+    if (!headers.has("content-type")) headers.set("content-type", "application/json")
+    const res = await fetchImpl(`${baseUrl}/__batch`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        ...(viewerId !== undefined ? { viewerId } : {}),
+        calls: rawCalls.map((c) => ({ id: c.id, path: c.path, ...(c.input !== undefined ? { input: serializeEnvelope(c.input) } : {}) }))
+      }),
+      ...(signal !== undefined ? { signal } : {})
+    })
+    const payload = await parseResponseJson(res)
+    if (!res.ok) throw reviveRemoteError(res.status, "__batch", payload)
+    const batch = payload as BatchResponsePayload
+    const entities = decodeEntities(batch.entities, batch.entitiesMeta)
+    if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
+    const out = new Map<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>()
+    for (const item of batch.results) {
+      if (item.ok) out.set(item.id, { ok: true, value: deserializeEnvelope(item.data) })
+      else out.set(item.id, { ok: false, error: reviveRemoteError(item.status, item.id, item.error) })
+    }
+    return { results: out, entities }
+  }
+
+  const flushBucket = (key: string): void => {
+    const bucket = pendingBuckets.get(key)
+    if (bucket === undefined) return
+    pendingBuckets.delete(key)
+    const maxBatch = Math.max(1, batchCfg?.maxBatchSize ?? 50)
+    for (let i = 0; i < bucket.items.length; i += maxBatch) {
+      const slice = bucket.items.slice(i, i + maxBatch)
+      const calls: ReadonlyArray<RawBatchCall> = slice.map((item) => ({ id: item.id, path: item.path, ...(item.input !== undefined ? { input: item.input } : {}) }))
+      invokeBatchRaw(calls, new Headers(bucket.headers), bucket.viewerId).then(
+        ({ results }) => {
+          for (const item of slice) {
+            const entry = results.get(item.id)
+            if (entry === undefined) item.reject(new RpcClientError({ status: 500, code: "MISSING_BATCH_RESULT", message: `Missing batch result for ${item.path}`, data: null, path: item.path }))
+            else if (entry.ok) item.resolve(entry.value)
+            else item.reject(entry.error)
+          }
+        },
+        (err) => { for (const item of slice) item.reject(wrapNetworkError(item.path)(err)) }
+      )
+    }
+  }
+
+  const invokeSingle = (path: string, input: unknown, callOpts?: RpcCallOptions): Effect.Effect<any, any> =>
     Effect.tryPromise({
       try: async (signal) => {
         const headers = await mergeHeaders(options.headers, callOpts?.headers)
         const viewerId = getViewer(callOpts?.viewerId)
         if (viewerId !== undefined && !headers.has("x-viewer-id")) headers.set("x-viewer-id", viewerId)
         const isMulti = containsFile(input)
+
+        if (batchCfg !== undefined && !isMulti && callOpts?.signal === undefined) {
+          const key = `${viewerId ?? ""}\n${headerKey(headers)}`
+          let bucket = pendingBuckets.get(key)
+          if (bucket === undefined) {
+            bucket = { headers, viewerId, items: [], scheduled: false }
+            pendingBuckets.set(key, bucket)
+          }
+          const promise = new Promise<unknown>((resolve, reject) => {
+            bucket!.items.push({ id: `q_${++seq}`, path, input, resolve, reject })
+          })
+          if (!bucket.scheduled) {
+            bucket.scheduled = true
+            const win = batchCfg.windowMs ?? 0
+            if (win <= 0) queueMicrotask(() => flushBucket(key))
+            else setTimeout(() => flushBucket(key), win)
+          }
+          return await promise
+        }
+
         if (isMulti) headers.delete("content-type")
         else if (!headers.has("content-type")) headers.set("content-type", "application/json")
 
@@ -113,13 +228,11 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
           signal: callOpts?.signal ?? signal
         })
         const payload = await parseResponseJson(res)
-        if (!res.ok) throw toClientError(res.status, path, payload)
+        if (!res.ok) throw reviveRemoteError(res.status, path, payload)
         if (P.isObject(payload)) {
           const rec = payload as Record<string, unknown>
           const entities = decodeEntities(rec.entities, rec.entitiesMeta)
-          if (entities.length > 0 && options.onEntities) {
-            await options.onEntities(entities)
-          }
+          if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
           if ("json" in rec) return deserializeEnvelope(rec as unknown as WireEnvelope)
         }
         return payload
@@ -134,34 +247,19 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     Effect.tryPromise({
       try: async (signal) => {
         const headers = await mergeHeaders(options.headers, callOpts?.headers)
-        if (!headers.has("content-type")) headers.set("content-type", "application/json")
         const viewerId = getViewer(callOpts?.viewerId)
         const rawCalls: ReadonlyArray<RawBatchCall> = Array.isArray(callsInput)
           ? callsInput
           : Object.entries(callsInput).map(([id, d]) => ({ id, path: d.path, input: d.input }))
-
-        const res = await fetchImpl(`${baseUrl}/__batch`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            ...(viewerId !== undefined ? { viewerId } : {}),
-            calls: rawCalls.map((c) => ({ id: c.id, path: c.path, ...(c.input !== undefined ? { input: serializeEnvelope(c.input) } : {}) }))
-          }),
-          signal: callOpts?.signal ?? signal
-        })
-        const payload = await parseResponseJson(res)
-        if (!res.ok) throw toClientError(res.status, "__batch", payload)
-        const batch = payload as BatchResponsePayload
-        const entities = decodeEntities(batch.entities, batch.entitiesMeta)
-        if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
+        const { results: map, entities } = await invokeBatchRaw(rawCalls, headers, viewerId, callOpts?.signal ?? signal)
         const results: Record<string, unknown> = {}
-        for (const item of batch.results) {
-          if (!item.ok) throw toClientError(item.status, item.id, item.error)
-          results[item.id] = deserializeEnvelope(item.data)
+        for (const [id, entry] of map) {
+          if (!entry.ok) throw entry.error
+          results[id] = entry.value
         }
         return { results, entities }
       },
-      catch: wrapNetworkError("__batch")
+      catch: (c) => wrapNetworkError("__batch")(c) as RpcClientError
     })
 
   const makeProxy = (segments: ReadonlyArray<string>): unknown => {
@@ -179,4 +277,112 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     })
   }
   return makeProxy([]) as RpcClient<TRouter>
+}
+
+export interface EffectHttpRpcClientOptions {
+  readonly url: string
+  readonly headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>) | undefined
+  readonly onEntities?: ((entities: ReadonlyArray<EntityRecord>) => Effect.Effect<void> | void | Promise<void>) | undefined
+  readonly viewerId?: string | (() => string | undefined) | undefined
+}
+
+/** Effect-native RPC client powered by Effect v4 `HttpClient.HttpClient` (supports `HttpClient.retryTransient`, `HttpClient.mapRequest`, `Schedule`, and `Effect.timeout` natively). */
+export const createEffectHttpClient = <TRouter extends Router>(
+  options: EffectHttpRpcClientOptions
+): RpcRouterClient<TRouter, HttpClient.HttpClient> & {
+  readonly $batchEffect: {
+    <const T extends Record<string, RpcBatchDescriptor<any>>>(calls: T, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<RpcBatchResults<T>>, RpcClientError, HttpClient.HttpClient>
+    (calls: ReadonlyArray<RawBatchCall>, options?: RpcCallOptions): Effect.Effect<RpcBatchOutcome<Readonly<Record<string, unknown>>>, RpcClientError, HttpClient.HttpClient>
+  }
+} => {
+  const baseUrl = options.url.replace(/\/+$/, "")
+  const getViewer = (override?: string) => override ?? (typeof options.viewerId === "function" ? options.viewerId() : options.viewerId)
+
+  const handleEntities = (entities: ReadonlyArray<EntityRecord>): Effect.Effect<void> => {
+    if (entities.length === 0 || !options.onEntities) return Effect.void
+    const res = options.onEntities(entities)
+    if (Effect.isEffect(res)) return res
+    return Effect.promise(() => Promise.resolve(res))
+  }
+
+  const invokeSingle = (path: string, input: unknown, callOpts?: RpcCallOptions): Effect.Effect<any, any, HttpClient.HttpClient> =>
+    Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const headers = yield* Effect.promise(() => mergeHeaders(options.headers, callOpts?.headers))
+      const viewerId = getViewer(callOpts?.viewerId)
+      if (viewerId !== undefined && !headers.has("x-viewer-id")) headers.set("x-viewer-id", viewerId)
+      const isMulti = containsFile(input)
+
+      let req = HttpClientRequest.post(`${baseUrl}/${path}`)
+      headers.forEach((v, k) => {
+        if (!isMulti || k.toLowerCase() !== "content-type") req = HttpClientRequest.setHeader(req, k, v)
+      })
+      req = isMulti
+        ? HttpClientRequest.bodyFormData(req, encodeMultipartBody(input))
+        : HttpClientRequest.bodyText(req, JSON.stringify(serializeEnvelope(input)), "application/json")
+
+      const res = yield* http.execute(req).pipe(Effect.mapError(wrapNetworkError(path)))
+      const text = yield* res.text.pipe(Effect.mapError(wrapNetworkError(path)))
+      let payload: unknown = undefined
+      if (text.trim().length > 0) {
+        try { payload = JSON.parse(text) as unknown } catch { payload = text }
+      }
+      if (res.status < 200 || res.status >= 300) return yield* Effect.fail(reviveRemoteError(res.status, path, payload))
+      if (P.isObject(payload)) {
+        const rec = payload as Record<string, unknown>
+        yield* handleEntities(decodeEntities(rec.entities, rec.entitiesMeta))
+        if ("json" in rec) return deserializeEnvelope(rec as unknown as WireEnvelope)
+      }
+      return payload
+    })
+
+  const invokeBatch = (
+    callsInput: Record<string, RpcBatchDescriptor<any>> | ReadonlyArray<RawBatchCall>,
+    callOpts?: RpcCallOptions
+  ): Effect.Effect<RpcBatchOutcome<any>, RpcClientError, HttpClient.HttpClient> =>
+    Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const headers = yield* Effect.promise(() => mergeHeaders(options.headers, callOpts?.headers))
+      const viewerId = getViewer(callOpts?.viewerId)
+      const rawCalls: ReadonlyArray<RawBatchCall> = Array.isArray(callsInput)
+        ? callsInput
+        : Object.entries(callsInput).map(([id, d]) => ({ id, path: d.path, input: d.input }))
+      let req = HttpClientRequest.post(`${baseUrl}/__batch`)
+      headers.forEach((v, k) => { req = HttpClientRequest.setHeader(req, k, v) })
+      req = HttpClientRequest.bodyText(
+        req,
+        JSON.stringify({
+          ...(viewerId !== undefined ? { viewerId } : {}),
+          calls: rawCalls.map((c) => ({ id: c.id, path: c.path, ...(c.input !== undefined ? { input: serializeEnvelope(c.input) } : {}) }))
+        }),
+        "application/json"
+      )
+      const res = yield* http.execute(req).pipe(Effect.mapError((c) => wrapNetworkError("__batch")(c) as RpcClientError))
+      const text = yield* res.text.pipe(Effect.mapError((c) => wrapNetworkError("__batch")(c) as RpcClientError))
+      const payload = text.trim().length > 0 ? (JSON.parse(text) as unknown) : undefined
+      if (res.status < 200 || res.status >= 300) return yield* Effect.fail(reviveRemoteError(res.status, "__batch", payload) as RpcClientError)
+      const batch = payload as BatchResponsePayload
+      const entities = decodeEntities(batch.entities, batch.entitiesMeta)
+      yield* handleEntities(entities)
+      const results: Record<string, unknown> = {}
+      for (const item of batch.results) {
+        if (!item.ok) return yield* Effect.fail(reviveRemoteError(item.status, item.id, item.error) as RpcClientError)
+        results[item.id] = deserializeEnvelope(item.data)
+      }
+      return { results, entities } satisfies RpcBatchOutcome<any>
+    })
+
+  const makeProxy = (segments: ReadonlyArray<string>): unknown => {
+    const path = segments.join("/")
+    return new Proxy(() => {}, {
+      get(_target, prop) {
+        if (prop === "then" || prop === "catch" || prop === "finally" || typeof prop === "symbol") return undefined
+        if (segments.length === 0 && prop === "$batchEffect") return invokeBatch
+        if (prop === "effect") return (input?: unknown, callOpts?: RpcCallOptions) => invokeSingle(path, input, callOpts)
+        if (prop === "$call") return (input?: unknown): RpcBatchDescriptor => ({ _tag: "RpcBatchDescriptor", path, input })
+        return makeProxy([...segments, String(prop)])
+      }
+    })
+  }
+  return makeProxy([]) as any
 }

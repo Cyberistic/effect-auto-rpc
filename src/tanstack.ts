@@ -17,10 +17,18 @@ export interface QueryClientLike {
   setQueryData(queryKey: ReadonlyArray<unknown>, updater: unknown): unknown
   getQueryData?(queryKey: ReadonlyArray<unknown>): unknown
 }
-export interface TanStackQueryFunctionContext { readonly signal?: AbortSignal | undefined }
+export interface TanStackQueryFunctionContext<TPageParam = unknown> {
+  readonly signal?: AbortSignal | undefined
+  readonly pageParam?: TPageParam | undefined
+}
 export type TanStackQueryOptions<TOutput, TExtra extends Record<string, unknown> = {}> = {
   readonly queryKey: ReadonlyArray<unknown>
   readonly queryFn: (ctx?: TanStackQueryFunctionContext) => Promise<TOutput>
+} & TExtra
+export type TanStackInfiniteQueryOptions<TOutput, TPageParam, TExtra extends Record<string, unknown> = {}> = {
+  readonly queryKey: ReadonlyArray<unknown>
+  readonly initialPageParam: TPageParam
+  readonly queryFn: (ctx: TanStackQueryFunctionContext<TPageParam>) => Promise<TOutput>
 } & TExtra
 export type TanStackMutationOptions<TInput, TOutput, TExtra extends Record<string, unknown> = {}> = {
   readonly mutationKey: ReadonlyArray<unknown>
@@ -29,12 +37,22 @@ export type TanStackMutationOptions<TInput, TOutput, TExtra extends Record<strin
 
 export type TanStackProcedureUtils<TInput, TOutput> = {
   readonly key: (input?: TInput | { readonly input?: TInput }) => ReadonlyArray<unknown>
+  readonly queryKey: (input?: TInput | { readonly input?: TInput }) => ReadonlyArray<unknown>
+  readonly call: [TInput] extends [void | undefined]
+    ? (input?: TInput, options?: RpcCallOptions) => Promise<TOutput>
+    : (input: TInput, options?: RpcCallOptions) => Promise<TOutput>
   readonly queryOptions: [TInput] extends [void | undefined]
     ? <TExtra extends Record<string, unknown> = {}>(options?: ({ readonly input?: TInput } & TExtra) | undefined) => TanStackQueryOptions<TOutput, Omit<TExtra, "input">>
     : {
         <TExtra extends Record<string, unknown> = {}>(options: { readonly input: TInput } & TExtra): TanStackQueryOptions<TOutput, Omit<TExtra, "input">>
         <TExtra extends Record<string, unknown> = {}>(input: TInput, extra?: TExtra): TanStackQueryOptions<TOutput, TExtra>
       }
+  readonly infiniteOptions: <TPageParam, TExtra extends Record<string, unknown> = {}>(
+    options: {
+      readonly input: (pageParam: TPageParam) => TInput
+      readonly initialPageParam: TPageParam
+    } & TExtra
+  ) => TanStackInfiniteQueryOptions<TOutput, TPageParam, Omit<TExtra, "input" | "initialPageParam">>
   readonly mutationOptions: <TExtra extends Record<string, unknown> = {}>(extra?: TExtra) => TanStackMutationOptions<TInput, TOutput, TExtra>
   readonly $call: [TInput] extends [void | undefined] ? (input?: TInput) => RpcBatchDescriptor<TOutput> : (input: TInput) => RpcBatchDescriptor<TOutput>
 }
@@ -42,11 +60,12 @@ export type TanStackProcedureUtils<TInput, TOutput> = {
 export type TanStackRouterUtils<R extends Router> = {
   readonly [K in keyof R]: R[K] extends AnyProcedure
     ? TanStackProcedureUtils<InferProcedureInput<R[K]>, InferProcedureOutput<R[K]>>
-    : R[K] extends Router ? TanStackRouterUtils<R[K]> & { readonly key: () => ReadonlyArray<unknown> } : never
+    : R[K] extends Router ? TanStackRouterUtils<R[K]> & { readonly key: () => ReadonlyArray<unknown>; readonly queryKey: () => ReadonlyArray<unknown> } : never
 }
 
 export type TanStackQueryUtils<R extends Router> = TanStackRouterUtils<R> & {
   readonly key: () => ReadonlyArray<unknown>
+  readonly queryKey: () => ReadonlyArray<unknown>
   readonly scope: (...interceptors: ReadonlyArray<TanStackInterceptor>) => TanStackQueryUtils<R>
   readonly prefetchDiff: <const T extends Record<string, RpcBatchDescriptor<any>>>(
     queryClient: QueryClientLike,
@@ -82,7 +101,7 @@ const buildKey = (prefix: ReadonlyArray<unknown>, path: ReadonlyArray<string>, i
 const getLeaf = (client: RpcClient<any>, segments: ReadonlyArray<string>) =>
   segments.reduce<any>((acc, seg) => acc[seg], client) as (input?: unknown, options?: RpcCallOptions) => Promise<unknown>
 
-/** Create an oRPC-compatible TanStack Query v5 proxy around a `effect-auto-rpc` client. */
+/** Create a TanStack Query v5 + TanStack DB proxy around an `effect-auto-rpc` client. */
 export const createTanStackQueryUtils = <TRouter extends Router>(
   client: RpcClient<TRouter>,
   options: TanStackQueryUtilsOptions = {}
@@ -120,10 +139,18 @@ export const createTanStackQueryUtils = <TRouter extends Router>(
             return outcome
           }
         }
-        if (prop === "key") {
+        if (prop === "key" || prop === "queryKey") {
           return (arg?: unknown) => {
             const ctx = runInterceptors(interceptors, segments, isWrappedInput(arg) ? arg.input : arg)
             return buildKey(ctx.keyPrefix, segments, ctx.input)
+          }
+        }
+        if (prop === "call") {
+          return (input?: unknown, callOpts?: RpcCallOptions) => {
+            const ctx = runInterceptors(interceptors, segments, input)
+            const headers = new Headers(ctx.headers)
+            if (callOpts?.headers !== undefined) new Headers(callOpts.headers).forEach((v, k) => headers.set(k, v))
+            return getLeaf(client, segments)(ctx.input, { ...callOpts, headers })
           }
         }
         if (prop === "queryOptions") {
@@ -140,6 +167,23 @@ export const createTanStackQueryUtils = <TRouter extends Router>(
               queryKey: buildKey(ctx.keyPrefix, segments, ctx.input),
               queryFn: (fnCtx?: TanStackQueryFunctionContext) =>
                 leaf(ctx.input, { headers: ctx.headers, ...(fnCtx?.signal !== undefined ? { signal: fnCtx.signal } : {}) })
+            }
+          }
+        }
+        if (prop === "infiniteOptions") {
+          return (arg: { readonly input: (pageParam: unknown) => unknown; readonly initialPageParam: unknown } & Record<string, unknown>) => {
+            const { input: inputFn, initialPageParam, ...extra } = arg
+            const initialCtx = runInterceptors(interceptors, segments, inputFn(initialPageParam))
+            const leaf = getLeaf(client, segments)
+            return {
+              ...extra,
+              initialPageParam,
+              queryKey: [...buildKey(initialCtx.keyPrefix, segments, initialCtx.input), "infinite"] as const,
+              queryFn: (fnCtx?: TanStackQueryFunctionContext) => {
+                const pageInput = inputFn(fnCtx?.pageParam !== undefined ? fnCtx.pageParam : initialPageParam)
+                const ctx = runInterceptors(interceptors, segments, pageInput)
+                return leaf(ctx.input, { headers: ctx.headers, ...(fnCtx?.signal !== undefined ? { signal: fnCtx.signal } : {}) })
+              }
             }
           }
         }

@@ -1,13 +1,19 @@
 import { describe, expect, it } from "bun:test"
 import { Context, Effect, Exit, Fiber, Layer, Option, Request as EffectRequest, RequestResolver, Schema } from "effect"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HttpApiSchema, OpenApi } from "effect/http-api"
 import {
   EntityPoolCollector,
   RpcClientError,
   RpcFile,
   RpcRequest,
+  callProcedure,
+  createDirectClient,
+  createEffectHttpClient,
   createRpcClient,
   createRpcHandler,
   createTanStackQueryUtils,
+  generateOpenApiDocument,
   httpError,
   inProject,
   router,
@@ -370,32 +376,31 @@ describe("effect-auto-rpc", () => {
       fetch: rig.fetchAdapter
     })
 
-    // 1. Middleware UnauthorizedError -> 401
-    const unauthExit = await Effect.runPromiseExit(client.auth.whoami.effect())
-    expect(Exit.isFailure(unauthExit)).toBe(true)
-    if (Exit.isFailure(unauthExit)) {
-      const err = unauthExit.cause.reasons[0]
-      expect(err?._tag).toBe("Fail")
-      if (err?._tag === "Fail") {
-        expect(err.error).toBeInstanceOf(RpcClientError)
-        expect(err.error.status).toBe(401)
-        expect(err.error.remoteTag).toBe("UnauthorizedError")
-        expect((err.error.data as { reason: string }).reason).toBe("missing-bearer-token")
-      }
-    }
+    // 1. Middleware UnauthorizedError -> 401, revived with exact `_tag` for E2E `Effect.catchTag`!
+    const caughtUnauth = await Effect.runPromise(
+      client.auth.whoami.effect().pipe(
+        Effect.catchTag("UnauthorizedError", (e) => Effect.succeed(`unauth:${e.reason}`))
+      )
+    )
+    expect(caughtUnauth).toBe("unauth:missing-bearer-token")
 
-    // 2. Handler ItemNotFoundError -> 404 via httpError()
+    // 2. Handler ItemNotFoundError -> 404 via httpError(), revived with exact `_tag`!
+    const caughtNotFound = await Effect.runPromise(
+      client.items.get.effect({ id: "missing_id" }).pipe(
+        Effect.catchTag("ItemNotFoundError", (e) => Effect.succeed(`missing:${e.itemId}`))
+      )
+    )
+    expect(caughtNotFound).toBe("missing:missing_id")
+
     let caught404: unknown
     try {
       await client.items.get({ id: "missing_id" })
     } catch (err) {
       caught404 = err
     }
-    expect(caught404).toBeInstanceOf(RpcClientError)
-    const err404 = caught404 as RpcClientError
-    expect(err404.status).toBe(404)
-    expect(err404.remoteTag).toBe("ItemNotFoundError")
-    expect((err404.data as { itemId: string }).itemId).toBe("missing_id")
+    expect((caught404 as { _tag: string; status: number; itemId: string })._tag).toBe("ItemNotFoundError")
+    expect((caught404 as { _tag: string; status: number; itemId: string }).status).toBe(404)
+    expect((caught404 as { _tag: string; status: number; itemId: string }).itemId).toBe("missing_id")
 
     // 3. Unexpected defect -> 500 redacted (no secret leak!)
     let caught500: unknown
@@ -671,5 +676,300 @@ describe("effect-auto-rpc", () => {
     expect((batch.entities[0]?.record as { joinedAt: unknown; credits: unknown }).credits).toBe(9007199254740993n)
 
     await handler.dispose()
+  })
+
+  it("v0.2.0: around-middleware (.wrap), HTTP response middleware (idempotency + 426), HttpApiSchema.status, and native HttpServerRequest", async () => {
+    class ConflictError extends Schema.TaggedError<ConflictError>()("ConflictError", {
+      key: Schema.String
+    }) {}
+
+    class MappedDbError extends Schema.TaggedError<MappedDbError>()("MappedDbError", {
+      code: Schema.String,
+      message: Schema.String
+    }) {
+      static readonly httpStatus = 409
+    }
+
+    class RawSqliteConstraintError extends Schema.TaggedError<RawSqliteConstraintError>()("RawSqliteConstraintError", {
+      detail: Schema.String
+    }) {}
+
+    class AuditTag extends Context.Service<AuditTag, string>()("test/AuditTag") {}
+
+    let sideEffectRuns = 0
+    const idempotencyCache = new Map<string, { readonly status: number; readonly body: string }>()
+
+    const r = router({
+      create: rpc
+        .annotate(AuditTag, "mutations.create")
+        .input(Schema.Struct({ name: Schema.String, duplicate: Schema.optional(Schema.Boolean) }))
+        .errors([MappedDbError, ConflictError.pipe(HttpApiSchema.status(409))])
+        .wrap((next, ctx) =>
+          next.pipe(
+            Effect.catch((e: unknown) =>
+              e instanceof RawSqliteConstraintError
+                ? Effect.fail(new MappedDbError({ code: "UNIQUE_VIOLATION", message: `${ctx.path}:${e.detail}` }))
+                : Effect.fail(e as never)
+            )
+          )
+        )
+        .handler(
+          Effect.fn("create")(function* (input) {
+            // Native Effect v4 HttpServerRequest is provided automatically
+            const httpReq = yield* HttpServerRequest.HttpServerRequest
+            const rpcReq = yield* RpcRequest
+            const audit = Context.getOrUndefined(rpcReq.annotations, AuditTag)
+            if (input.duplicate) {
+              return yield* Effect.fail(new RawSqliteConstraintError({ detail: input.name }))
+            }
+            sideEffectRuns += 1
+            return { id: `rec_${sideEffectRuns}`, name: input.name, audit, method: httpReq.method }
+          })
+        ),
+      conflict: rpc
+        .errors([ConflictError.pipe(HttpApiSchema.status(409))])
+        .handler(() => Effect.fail(new ConflictError({ key: "k1" })))
+    })
+
+    const handler = createRpcHandler(r, {
+      prefix: "/rpc",
+      httpMiddleware: [
+        // 1. Version floor check (426) before touching handler
+        (next) =>
+          Effect.gen(function* () {
+            const req = yield* HttpServerRequest.HttpServerRequest
+            if (req.headers["x-client-version"] === "0.0.1") {
+              return HttpServerResponse.jsonUnsafe({ _tag: "ClientTooOldError", code: "CLIENT_TOO_OLD", status: 426, message: "Upgrade required" }, { status: 426 })
+            }
+            return yield* next
+          }),
+        // 2. Idempotency-Key HTTP response caching
+        (next, ctx) =>
+          Effect.gen(function* () {
+            const req = yield* HttpServerRequest.HttpServerRequest
+            const key = req.headers["idempotency-key"]
+            if (!key || ctx.isBatch) return yield* next
+            const cacheKey = `${ctx.path}:${key}`
+            const hit = idempotencyCache.get(cacheKey)
+            if (hit !== undefined) {
+              return HttpServerResponse.text(hit.body, { status: hit.status, contentType: "application/json; charset=utf-8" })
+            }
+            const res = yield* next
+            if (res.status >= 200 && res.status < 300) {
+              const web = HttpServerResponse.toWeb(res)
+              const body = yield* Effect.promise(() => web.text())
+              idempotencyCache.set(cacheKey, { status: res.status, body })
+              return HttpServerResponse.text(body, { status: res.status, contentType: "application/json; charset=utf-8" })
+            }
+            return res
+          })
+      ]
+    })
+
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: (input, init) => handler(new Request(input, init))
+    })
+
+    // Idempotency replay: handler executes ONCE across two identical Idempotency-Key calls
+    const first = await client.create({ name: "alpha" }, { headers: { "Idempotency-Key": "idem-1" } })
+    const second = await client.create({ name: "alpha" }, { headers: { "Idempotency-Key": "idem-1" } })
+    expect(first).toEqual({ id: "rec_1", name: "alpha", audit: "mutations.create", method: "POST" })
+    expect(second).toEqual(first)
+    expect(sideEffectRuns).toBe(1)
+
+    // Around-middleware maps RawSqliteConstraintError -> MappedDbError (409) with E2E catchTag
+    const mapped = await Effect.runPromise(
+      client.create.effect({ name: "dup", duplicate: true }).pipe(
+        Effect.catchTag("MappedDbError", (e) => Effect.succeed(`${e.code}:${e.message}`))
+      )
+    )
+    expect(mapped).toBe("UNIQUE_VIOLATION:create:dup")
+
+    // HttpApiSchema.status(409) maps ConflictError automatically
+    const conflictRes = await handler(new Request("http://local/rpc/conflict", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ json: null }) }))
+    expect(conflictRes.status).toBe(409)
+
+    // Version floor middleware returns 426 without invoking handler
+    const floorRes = await handler(new Request("http://local/rpc/create", { method: "POST", headers: { "content-type": "application/json", "x-client-version": "0.0.1" }, body: JSON.stringify({ json: { name: "old" } }) }))
+    expect(floorRes.status).toBe(426)
+    expect(sideEffectRuns).toBe(1)
+
+    await handler.dispose()
+  })
+
+  it("v0.2.0: createDirectClient & callProcedure execute zero-HTTP in-process with typed E/R and $batch", async () => {
+    class Greeter extends Context.Service<Greeter, { readonly prefix: string }>()("test/Greeter") {}
+    class BadNameError extends Schema.TaggedError<BadNameError>()("BadNameError", { name: Schema.String }) {}
+
+    const r = router({
+      greet: {
+        hello: rpc
+          .input(Schema.Struct({ name: Schema.String }))
+          .errors([BadNameError])
+          .handler(
+            Effect.fn("hello")(function* (input) {
+              const g = yield* Greeter
+              const req = yield* RpcRequest
+              const pool = yield* EntityPoolCollector
+              if (input.name === "bad") return yield* Effect.fail(new BadNameError({ name: input.name }))
+              const msg = `${g.prefix} ${input.name} (${req.headers.get("x-tenant") ?? "none"})`
+              yield* pool.add({ table: "greetings", pk: input.name, record: { msg } })
+              return { msg }
+            })
+          )
+      }
+    })
+
+    // Standalone callProcedure keeps R = Greeter and E = BadNameError | InvalidInputError
+    const standalone = await Effect.runPromise(
+      callProcedure(r.greet.hello, { name: "Ada" }, { headers: { "x-tenant": "t1" } }).pipe(
+        Effect.provideService(Greeter, { prefix: "Hi" })
+      )
+    )
+    expect(standalone).toEqual({ msg: "Hi Ada (t1)" })
+
+    // Direct client with runtimeLayer + default headers + $batch
+    const seen: Array<EntityRecord> = []
+    const direct = createDirectClient(r, {
+      runtimeLayer: Layer.succeed(Greeter, { prefix: "Yo" }),
+      headers: { "x-tenant": "acme" },
+      onEntities: (e) => { seen.push(...e) }
+    })
+
+    expect(await direct.greet.hello({ name: "Grace" })).toEqual({ msg: "Yo Grace (acme)" })
+    expect(seen).toHaveLength(1)
+
+    const caught = await Effect.runPromise(
+      direct.greet.hello.effect({ name: "bad" }).pipe(
+        Effect.catchTag("BadNameError", (e) => Effect.succeed(`bad:${e.name}`))
+      )
+    )
+    expect(caught).toBe("bad:bad")
+
+    const batch = await direct.$batch({
+      a: direct.greet.hello.$call({ name: "A" }),
+      b: direct.greet.hello.$call({ name: "B" })
+    })
+    expect(batch.results).toEqual({ a: { msg: "Yo A (acme)" }, b: { msg: "Yo B (acme)" } })
+    expect(batch.entities).toHaveLength(2)
+    await direct.dispose()
+  })
+
+  it("v0.2.0: auto-batching client coalesces concurrent calls into 1 /__batch + Effect HttpClient client + TanStack infiniteOptions/queryKey/call", async () => {
+    let httpRequests = 0
+    const r = router({
+      pages: {
+        list: rpc
+          .input(Schema.Struct({ cursor: Schema.Number }))
+          .handler(
+            Effect.fn("pages.list")(function* ({ cursor }) {
+              const req = yield* RpcRequest
+              const pool = yield* EntityPoolCollector
+              const project = req.headers.get("x-project-id") ?? "none"
+              yield* pool.add({ table: "pages", pk: `${project}:${cursor}`, record: { cursor, project } })
+              return { items: [`${project}-${cursor}`], nextCursor: cursor < 2 ? cursor + 1 : null }
+            })
+          )
+      }
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const countingFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      httpRequests += 1
+      return handler(new Request(input, init))
+    }
+
+    // 1. Auto-batching coalesces 3 concurrent calls into ONE /__batch HTTP request
+    const hydrated: Array<EntityRecord> = []
+    const batchedClient = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: countingFetch,
+      batch: { windowMs: 0 },
+      onEntities: (e) => { hydrated.push(...e) }
+    })
+    const [p0, p1, p2] = await Promise.all([
+      batchedClient.pages.list({ cursor: 0 }),
+      batchedClient.pages.list({ cursor: 1 }),
+      batchedClient.pages.list({ cursor: 2 })
+    ])
+    expect(httpRequests).toBe(1)
+    expect([p0.items[0], p1.items[0], p2.items[0]]).toEqual(["none-0", "none-1", "none-2"])
+    expect(hydrated).toHaveLength(3)
+
+    // 2. TanStack Query v5: .queryKey(), .call(), and .infiniteOptions()
+    const plainClient = createRpcClient<typeof r>({ url: "http://local/rpc", fetch: countingFetch })
+    const scoped = createTanStackQueryUtils(plainClient).scope(inProject("proj_9"))
+    expect(scoped.pages.list.queryKey({ cursor: 0 })).toEqual(scoped.pages.list.key({ cursor: 0 }))
+    expect(await scoped.pages.list.call({ cursor: 0 })).toEqual({ items: ["proj_9-0"], nextCursor: 1 })
+    const inf = scoped.pages.list.infiniteOptions({
+      input: (pageParam: number) => ({ cursor: pageParam }),
+      initialPageParam: 0
+    })
+    expect(inf.initialPageParam).toBe(0)
+    expect(inf.queryKey).toEqual(["project", "proj_9", ["pages", "list"], { input: { cursor: 0 } }, "infinite"])
+    expect(await inf.queryFn({ pageParam: 1 })).toEqual({ items: ["proj_9-1"], nextCursor: 2 })
+
+    // 3. Effect-native HttpClient RPC client with HttpClient.mapRequest middleware
+    const effClient = createEffectHttpClient<typeof r>({ url: "http://local/rpc" })
+    const origFetch = globalThis.fetch
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => handler(new Request(input, init))) as typeof fetch
+    try {
+      const httpWithHeader = Layer.effect(
+        HttpClient.HttpClient,
+        Effect.map(HttpClient.HttpClient, HttpClient.mapRequest(HttpClientRequest.setHeader("x-project-id", "from-http-client")))
+      ).pipe(Layer.provide(FetchHttpClient.layer))
+
+      const res = await Effect.runPromise(
+        effClient.pages.list.effect({ cursor: 0 }).pipe(Effect.provide(httpWithHeader))
+      )
+      expect(res).toEqual({ items: ["from-http-client-0"], nextCursor: 1 })
+    } finally {
+      globalThis.fetch = origFetch
+    }
+
+    await handler.dispose()
+  })
+
+  it("v0.2.0: OpenAPI 3.1 reads Effect OpenApi.* annotations + filter + schemas + transformOperation + transform", () => {
+    class RetryPolicy extends Context.Service<RetryPolicy, "safe" | "keyed">()("test/RetryPolicy") {}
+
+    const r = router({
+      public: {
+        ping: rpc
+          .annotate(OpenApi.Summary, "Ping endpoint")
+          .annotate(OpenApi.Deprecated, true)
+          .annotate(OpenApi.Override, { "x-custom": 42 })
+          .annotate(RetryPolicy, "safe")
+          .output(Schema.Struct({ ok: Schema.Boolean }))
+          .handler(() => Effect.succeed({ ok: true }))
+      },
+      internal: {
+        secret: rpc
+          .annotate(OpenApi.Exclude, true)
+          .handler(() => Effect.succeed({ secret: 1 })),
+        filteredOut: rpc.handler(() => Effect.succeed({ hidden: true }))
+      }
+    })
+
+    const doc = generateOpenApiDocument(r, {
+      title: "Braven SDK",
+      includeBatchEndpoint: false,
+      filter: (path) => !path.startsWith("internal/"),
+      schemas: { ErrorCode: Schema.Literals(["NOT_FOUND", "CONFLICT"]) },
+      transformOperation: (_path, proc, op) => {
+        const retry = Context.getOrUndefined(proc.annotations, RetryPolicy)
+        return retry ? { ...op, "x-retry": retry } : op
+      },
+      transform: (d) => ({ ...d, info: { ...d.info, version: "2.0.0" } })
+    })
+
+    expect(Object.keys(doc.paths)).toEqual(["/rpc/public/ping"])
+    const pingOp = doc.paths["/rpc/public/ping"]!.post as Record<string, unknown>
+    expect(pingOp.summary).toBe("Ping endpoint")
+    expect(pingOp.deprecated).toBe(true)
+    expect(pingOp["x-custom"]).toBe(42)
+    expect(pingOp["x-retry"]).toBe("safe")
+    expect(doc.components.schemas.ErrorCode).toBeDefined()
+    expect(doc.info.version).toBe("2.0.0")
   })
 })

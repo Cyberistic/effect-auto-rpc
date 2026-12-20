@@ -1,6 +1,7 @@
 export * from "./envelope.ts"
 export * from "./procedure.ts"
 export * from "./handler.ts"
+export * from "./direct.ts"
 export * from "./openapi.ts"
 export * from "./client.ts"
 export * from "./tanstack.ts"

@@ -1,4 +1,5 @@
-import { JsonSchema, Option, Predicate as P, Schema, type SchemaAST } from "effect"
+import { Context, JsonSchema, Option, Predicate as P, Schema, type SchemaAST } from "effect"
+import { OpenApi } from "effect/http-api"
 import { RPC_FILE_MARKER } from "./envelope.ts"
 import { flattenRouter, type AnyProcedure, type Router } from "./procedure.ts"
 
@@ -8,6 +9,14 @@ export interface OpenApiOptions {
   readonly description?: string | undefined
   readonly prefix?: string | undefined
   readonly includeBatchEndpoint?: boolean | undefined
+  /** Filter which procedures appear in the generated OpenAPI document. */
+  readonly filter?: ((path: string, proc: AnyProcedure) => boolean) | undefined
+  /** Additional shared component schemas (Effect v4 `Schema` or raw JSON Schema) injected into `components.schemas`. */
+  readonly schemas?: Readonly<Record<string, Schema.Top | JsonSchema.JsonSchema>> | undefined
+  /** Per-operation transformer (e.g. derive `x-*` extensions from custom Effect `Context` annotations on `proc.annotations`). */
+  readonly transformOperation?: ((path: string, proc: AnyProcedure, operation: Record<string, unknown>) => Record<string, unknown>) | undefined
+  /** Document-level transformer applied after all paths and schemas are generated. */
+  readonly transform?: ((doc: OpenApiDocument) => OpenApiDocument) | undefined
 }
 
 export interface OpenApiDocument {
@@ -88,7 +97,12 @@ const envelopeSchema = (inner: JsonSchema.JsonSchema): JsonSchema.JsonSchema => 
   required: ["json"]
 })
 
-const buildOperation = (pathKey: string, proc: AnyProcedure, components: Record<string, JsonSchema.JsonSchema>): Record<string, unknown> => {
+const buildOperation = (
+  pathKey: string,
+  proc: AnyProcedure,
+  components: Record<string, JsonSchema.JsonSchema>,
+  options: OpenApiOptions
+): Record<string, unknown> => {
   const isMultipart = Option.match(proc.inputSchema, { onNone: () => false, onSome: (s) => schemaContainsFile(s.ast) })
   const responses: Record<string, unknown> = {
     "200": {
@@ -112,12 +126,19 @@ const buildOperation = (pathKey: string, proc: AnyProcedure, components: Record<
     }
   }
 
+  const summary = Option.getOrElse(Context.getOption(proc.annotations, OpenApi.Summary), () => proc.meta.summary)
+  const description = Option.getOrElse(Context.getOption(proc.annotations, OpenApi.Description), () => proc.meta.description)
+  const deprecated = Option.getOrElse(Context.getOption(proc.annotations, OpenApi.Deprecated), () => proc.meta.deprecated)
+  const override = Option.getOrUndefined(Context.getOption(proc.annotations, OpenApi.Override))
+  const opTransform = Option.getOrUndefined(Context.getOption(proc.annotations, OpenApi.Transform))
+
   const segs = pathKey.split("/")
-  const op: Record<string, unknown> = {
+  let op: Record<string, unknown> = {
     operationId: pathKey.replaceAll("/", "_"),
     tags: proc.meta.tags ?? [segs.length > 1 ? segs[0]! : "default"],
-    ...(proc.meta.summary !== undefined ? { summary: proc.meta.summary } : {}),
-    ...(proc.meta.description !== undefined ? { description: proc.meta.description } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(deprecated === true ? { deprecated: true } : {}),
     responses
   }
   if (Option.isSome(proc.inputSchema)) {
@@ -127,17 +148,31 @@ const buildOperation = (pathKey: string, proc: AnyProcedure, components: Record<
       content: isMultipart ? { "multipart/form-data": { schema: inputSchema } } : { "application/json": { schema: envelopeSchema(inputSchema) } }
     }
   }
+  if (proc.meta.extensions !== undefined) op = { ...op, ...proc.meta.extensions }
+  if (override !== undefined) op = { ...op, ...override }
+  if (opTransform !== undefined) op = opTransform(op)
+  if (options.transformOperation !== undefined) op = options.transformOperation(pathKey, proc, op)
   return op
 }
 
-/** Generate an OpenAPI 3.1.0 document directly from a `effect-auto-rpc` router's Effect v4 Schemas. */
+/** Generate an OpenAPI 3.1.0 document directly from a `effect-auto-rpc` router's Effect v4 Schemas & `OpenApi.*` annotations. */
 export const generateOpenApiDocument = (root: Router, options: OpenApiOptions = {}): OpenApiDocument => {
   const raw = (options.prefix ?? "/rpc").replace(/\/+$/, "")
   const prefix = raw.startsWith("/") ? raw : `/${raw}`
   const schemas: Record<string, JsonSchema.JsonSchema> = {}
   const paths: Record<string, Record<string, unknown>> = {}
 
-  for (const [pathKey, proc] of flattenRouter(root)) paths[`${prefix}/${pathKey}`] = { post: buildOperation(pathKey, proc, schemas) }
+  if (options.schemas !== undefined) {
+    for (const [name, entry] of Object.entries(options.schemas)) {
+      schemas[name] = Schema.isSchema(entry) ? compileSchema(entry, schemas) : entry
+    }
+  }
+
+  for (const [pathKey, proc] of flattenRouter(root)) {
+    if (Context.get(proc.annotations, OpenApi.Exclude)) continue
+    if (options.filter !== undefined && !options.filter(pathKey, proc)) continue
+    paths[`${prefix}/${pathKey}`] = { post: buildOperation(pathKey, proc, schemas, options) }
+  }
 
   if (options.includeBatchEndpoint !== false) {
     paths[`${prefix}/__batch`] = {
@@ -165,10 +200,11 @@ export const generateOpenApiDocument = (root: Router, options: OpenApiOptions = 
     }
   }
 
-  return {
+  const doc: OpenApiDocument = {
     openapi: "3.1.0",
     info: { title: options.title ?? "effect-auto-rpc API", version: options.version ?? "1.0.0", ...(options.description !== undefined ? { description: options.description } : {}) },
     paths,
     components: { schemas }
   }
+  return options.transform !== undefined ? options.transform(doc) : doc
 }
