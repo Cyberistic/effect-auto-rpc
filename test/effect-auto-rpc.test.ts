@@ -1309,4 +1309,57 @@ describe("effect-auto-rpc", () => {
     await rowHandler.dispose()
     await colHandler.dispose()
   })
+
+  it("isolates conditionalRevalidate ETag cache by canonicalized headers (x-project-id / authorization) with zero cross-tenant leakage", async () => {
+    const r = router({
+      project: {
+        summary: rpc.handler(
+          Effect.fn("project.summary")(function* () {
+            const req = yield* RpcRequest
+            const projectId = req.headers.get("x-project-id") ?? "none"
+            const auth = req.headers.get("authorization") ?? "anon"
+            return { projectId, auth, secret: `data_for_${projectId}_${auth}` }
+          })
+        )
+      }
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const sentEtags: Array<string | undefined> = []
+    const responseBodies: Array<string> = []
+
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      batch: { windowMs: 0, conditionalRevalidate: true },
+      fetch: async (input, init) => {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as { calls?: Array<{ etag?: string }> }
+        sentEtags.push(reqBody.calls?.[0]?.etag)
+        const res = await handler(new Request(input, init))
+        responseBodies.push(await res.clone().text())
+        return res
+      }
+    })
+
+    // 1. Project A -> cold 200
+    const resA1 = await client.project.summary(undefined, { headers: { "x-project-id": "proj_A", authorization: "Bearer alice" } })
+    expect(resA1).toEqual({ projectId: "proj_A", auth: "Bearer alice", secret: "data_for_proj_A_Bearer alice" })
+    expect(sentEtags[0]).toBeUndefined()
+
+    // 2. Project B (inputless, different header!) -> MUST NOT send proj_A's ETag or leak proj_A's cached value!
+    const resB1 = await client.project.summary(undefined, { headers: { "x-project-id": "proj_B", authorization: "Bearer alice" } })
+    expect(resB1).toEqual({ projectId: "proj_B", auth: "Bearer alice", secret: "data_for_proj_B_Bearer alice" })
+    expect(sentEtags[1]).toBeUndefined()
+
+    // 3. Different Authorization on Project A -> MUST NOT collide with alice's ETag slot!
+    const resBob = await client.project.summary(undefined, { headers: { "x-project-id": "proj_A", authorization: "Bearer bob" } })
+    expect(resBob).toEqual({ projectId: "proj_A", auth: "Bearer bob", secret: "data_for_proj_A_Bearer bob" })
+    expect(sentEtags[2]).toBeUndefined()
+
+    // 4. Switch back to Project A (alice) -> hits 304 notModified cleanly with exact object reference!
+    const resA2 = await client.project.summary(undefined, { headers: { "x-project-id": "proj_A", authorization: "Bearer alice" } })
+    expect(resA2).toBe(resA1)
+    expect(sentEtags[3]).toBeDefined()
+    expect(responseBodies[3]).toContain('"notModified":true')
+
+    await handler.dispose()
+  })
 })

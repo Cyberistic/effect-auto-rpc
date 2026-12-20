@@ -182,10 +182,10 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
   const maxEtagEntries = Math.max(16, batchCfg?.maxEtagEntries ?? 256)
   const etagCache = new Map<string, { readonly etag: string; readonly value: unknown }>()
 
-  const etagKeyOf = (viewerId: string | undefined, path: string, input: unknown): string => {
+  const etagKeyOf = (viewerId: string | undefined, canonicalHeaders: string, path: string, input: unknown): string => {
     let serialized = ""
     try { serialized = input === undefined ? "" : JSON.stringify(serializeEnvelope(input)) } catch { serialized = String(input) }
-    return `${viewerId ?? ""}\n${path}\n${serialized}`
+    return `${viewerId ?? ""}\n${canonicalHeaders}\n${path}\n${serialized}`
   }
 
   const rememberEtag = (key: string, etag: string, value: unknown): void => {
@@ -204,11 +204,12 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     signal?: AbortSignal
   ): Promise<{ readonly results: ReadonlyMap<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>; readonly entities: ReadonlyArray<EntityRecord> }> => {
     if (!headers.has("content-type")) headers.set("content-type", "application/json")
+    const canonicalHeaders = conditionalRevalidate ? headerKey(headers) : ""
     const cacheKeysById = new Map<string, string>()
     const wireCalls = rawCalls.map((c) => {
       let etag = c.etag
       if (conditionalRevalidate) {
-        const ck = etagKeyOf(viewerId, c.path, c.input)
+        const ck = etagKeyOf(viewerId, canonicalHeaders, c.path, c.input)
         cacheKeysById.set(c.id, ck)
         if (etag === undefined) etag = etagCache.get(ck)?.etag
       }

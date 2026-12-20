@@ -1,6 +1,6 @@
 {
   "name": "effect-auto-rpc",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Effect v4-native RPC framework with oRPC-compatible wire envelope, 1-fiber batching, OpenAPI 3.1, and TanStack Query proxy",
   "license": "MIT",
   "author": "Cyberistic",
