@@ -52,13 +52,15 @@ export type TanStackMutationOptions<TInput, TOutput, TExtra extends Record<strin
   readonly mutationFn: (input: TInput) => Promise<TOutput>
 } & TExtra
 
+type IsOptionalInput<Input> = 0 extends 1 & Input ? false : [undefined] extends [Input] ? true : [Input] extends [void | undefined] ? true : false
+
 export type TanStackProcedureUtils<TInput, TOutput> = {
   readonly key: (input?: TInput | { readonly input?: TInput }) => ReadonlyArray<unknown>
   readonly queryKey: (input?: TInput | { readonly input?: TInput }) => ReadonlyArray<unknown>
-  readonly call: [TInput] extends [void | undefined]
+  readonly call: IsOptionalInput<TInput> extends true
     ? (input?: TInput, options?: RpcCallOptions) => Promise<TOutput>
     : (input: TInput, options?: RpcCallOptions) => Promise<TOutput>
-  readonly queryOptions: [TInput] extends [void | undefined]
+  readonly queryOptions: IsOptionalInput<TInput> extends true
     ? <TExtra extends Record<string, unknown> = {}>(options?: ({ readonly input?: TInput } & TExtra) | undefined) => TanStackQueryOptions<TOutput, Omit<TExtra, "input">>
     : {
         <TExtra extends Record<string, unknown> = {}>(options: { readonly input: TInput } & TExtra): TanStackQueryOptions<TOutput, Omit<TExtra, "input">>
@@ -71,7 +73,7 @@ export type TanStackProcedureUtils<TInput, TOutput> = {
     } & TExtra
   ) => TanStackInfiniteQueryOptions<TOutput, TPageParam, Omit<TExtra, "input" | "initialPageParam">>
   readonly mutationOptions: <TExtra extends Record<string, unknown> = {}>(extra?: TExtra) => TanStackMutationOptions<TInput, TOutput, TExtra>
-  readonly $call: [TInput] extends [void | undefined] ? (input?: TInput) => RpcBatchDescriptor<TOutput> : (input: TInput) => RpcBatchDescriptor<TOutput>
+  readonly $call: IsOptionalInput<TInput> extends true ? (input?: TInput) => RpcBatchDescriptor<TOutput> : (input: TInput) => RpcBatchDescriptor<TOutput>
 }
 
 export type TanStackRouterUtils<R extends Router> = {

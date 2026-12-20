@@ -47,8 +47,9 @@ export interface RawBatchCall { readonly id: string; readonly path: string; read
 export type RpcBatchResults<T extends Record<string, RpcBatchDescriptor<any>>> = { readonly [K in keyof T]: T[K] extends RpcBatchDescriptor<infer O> ? O : unknown }
 export interface RpcBatchOutcome<T> { readonly results: T; readonly entities: ReadonlyArray<EntityRecord> }
 
-type OptionalCall<Input, Return> = [Input] extends [void | undefined] ? (input?: Input, options?: RpcCallOptions) => Return : (input: Input, options?: RpcCallOptions) => Return
-type OptionalDescriptor<Input, Output> = [Input] extends [void | undefined] ? (input?: Input) => RpcBatchDescriptor<Output> : (input: Input) => RpcBatchDescriptor<Output>
+type IsOptionalInput<Input> = 0 extends 1 & Input ? false : [undefined] extends [Input] ? true : [Input] extends [void | undefined] ? true : false
+type OptionalCall<Input, Return> = IsOptionalInput<Input> extends true ? (input?: Input, options?: RpcCallOptions) => Return : (input: Input, options?: RpcCallOptions) => Return
+type OptionalDescriptor<Input, Output> = IsOptionalInput<Input> extends true ? (input?: Input) => RpcBatchDescriptor<Output> : (input: Input) => RpcBatchDescriptor<Output>
 
 /** Procedure client preserving the server's exact tagged error union `Errors` alongside `RpcClientError` for E2E `Effect.catchTag(...)`. */
 export type RpcProcedureClient<Input, Output, Errors = never, Req = never> = OptionalCall<Input, Promise<Output>> & {

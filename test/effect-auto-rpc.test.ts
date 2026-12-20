@@ -1133,4 +1133,66 @@ describe("effect-auto-rpc", () => {
 
     await handler.dispose()
   })
+
+  it("tracks WireInput (S['Encoded']) separately from HandlerInput (S['Type']) for defaults, brands, and transforms across HTTP, direct, and TanStack Query", async () => {
+    const UserId = Schema.String.pipe(Schema.brand("UserId"))
+    type UserId = typeof UserId.Type
+
+    const ListInput = Schema.Struct({
+      userId: UserId,
+      page: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+      limit: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(20))),
+      tag: Schema.OptionFromOptionalKey(Schema.String)
+    })
+
+    const r = router({
+      items: {
+        list: rpc.input(ListInput).handler(({ userId, page, limit, tag }) => {
+          // Handler receives DECODED S["Type"]: branded UserId, guaranteed numbers, Option<string>!
+          const uid: UserId = userId
+          const p: number = page
+          const l: number = limit
+          const t: string | null = Option.getOrNull(tag)
+          return Effect.succeed({ uid, p, l, t })
+        }),
+        optionalSearch: rpc
+          .input(Schema.UndefinedOr(Schema.Struct({ q: Schema.String })))
+          .handler((input) => Effect.succeed({ q: input?.q ?? "all" }))
+      }
+    })
+
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const httpClient = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      fetch: (input, init) => handler(new Request(input, init))
+    })
+    const direct = createDirectClient(r)
+    const utils = createTanStackQueryUtils(httpClient)
+
+    // 1. HTTP client accepts S["Encoded"] (plain string userId, omitted defaulted page/limit, omitted OptionFromOptionalKey tag!)
+    const httpRes1 = await httpClient.items.list({ userId: "u_42" })
+    expect(httpRes1).toEqual({ uid: "u_42" as UserId, p: 1, l: 20, t: null })
+
+    const httpRes2 = await httpClient.items.list({ userId: "u_42", page: 3, tag: "ml" })
+    expect(httpRes2).toEqual({ uid: "u_42" as UserId, p: 3, l: 20, t: "ml" })
+
+    // UndefinedOr input allows omitting argument entirely!
+    expect(await httpClient.items.optionalSearch()).toEqual({ q: "all" })
+    expect(await httpClient.items.optionalSearch({ q: "tq" })).toEqual({ q: "tq" })
+
+    // 2. Direct client & callProcedure accept S["Encoded"] too
+    const directRes = await direct.items.list({ userId: "u_99", limit: 50 })
+    expect(directRes).toEqual({ uid: "u_99" as UserId, p: 1, l: 50, t: null })
+
+    const procRes = await Effect.runPromise(callProcedure(r.items.list, { userId: "u_7", tag: "ai" }))
+    expect(procRes).toEqual({ uid: "u_7" as UserId, p: 1, l: 20, t: "ai" })
+
+    // 3. TanStack Query proxy (.queryOptions, .call, .$call) accepts S["Encoded"]
+    const tqRes = await utils.items.list.queryOptions({ input: { userId: "u_5" } }).queryFn()
+    expect(tqRes).toEqual({ uid: "u_5" as UserId, p: 1, l: 20, t: null })
+    expect(await utils.items.list.call({ userId: "u_5", page: 2 })).toEqual({ uid: "u_5" as UserId, p: 2, l: 20, t: null })
+
+    await direct.dispose()
+    await handler.dispose()
+  })
 })

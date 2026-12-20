@@ -27,11 +27,13 @@ export interface DirectClientOptions<R = never> {
   readonly onEntities?: ((entities: ReadonlyArray<EntityRecord>) => void | Promise<void>) | undefined
 }
 
-type OptionalDirectCall<Input, Return> = [Input] extends [void | undefined]
+type IsOptionalInput<Input> = 0 extends 1 & Input ? false : [undefined] extends [Input] ? true : [Input] extends [void | undefined] ? true : false
+
+type OptionalDirectCall<Input, Return> = IsOptionalInput<Input> extends true
   ? (input?: Input, options?: DirectCallOptions) => Return
   : (input: Input, options?: DirectCallOptions) => Return
 
-type OptionalDirectDescriptor<Input, Output> = [Input] extends [void | undefined]
+type OptionalDirectDescriptor<Input, Output> = IsOptionalInput<Input> extends true
   ? (input?: Input) => RpcBatchDescriptor<Output>
   : (input: Input) => RpcBatchDescriptor<Output>
 
@@ -70,9 +72,9 @@ const makeSyntheticRequest = (url: string, headers: Headers): { readonly webReq:
 }
 
 /** Execute a single `effect-auto-rpc` procedure directly in-process (zero HTTP, zero JSON serialization) with full typed `E` & `R`. */
-export const callProcedure = <I, O, E, R>(
-  proc: Procedure<I, O, E, R>,
-  input: I,
+export const callProcedure = <I, O, E, R, W = I>(
+  proc: Procedure<I, O, E, R, W>,
+  input: W,
   options: DirectCallOptions & { readonly path?: string | undefined } = {}
 ): Effect.Effect<O, E | InvalidInputError, R> =>
   Effect.gen(function* () {
