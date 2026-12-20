@@ -128,7 +128,13 @@ interface PendingAutoBatchItem {
   readonly input: unknown
   readonly resolve: (value: unknown) => void
   readonly reject: (err: unknown) => void
+  readonly cleanup: () => void
+  aborted: boolean
+  onSliceAbort?: () => void
 }
+
+const toAbortError = (signal: AbortSignal): unknown =>
+  signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError")
 
 /** Create a zero-overhead typed Effect + Promise RPC client (with E2E tagged error revival and optional auto-batching). */
 export const createRpcClient = <TRouter extends Router>(options: RpcClientOptions): RpcClient<TRouter> => {
@@ -173,20 +179,37 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     const bucket = pendingBuckets.get(key)
     if (bucket === undefined) return
     pendingBuckets.delete(key)
+    const liveItems = bucket.items.filter((item) => !item.aborted)
+    if (liveItems.length === 0) return
     const maxBatch = Math.max(1, batchCfg?.maxBatchSize ?? 50)
-    for (let i = 0; i < bucket.items.length; i += maxBatch) {
-      const slice = bucket.items.slice(i, i + maxBatch)
+    for (let i = 0; i < liveItems.length; i += maxBatch) {
+      const slice = liveItems.slice(i, i + maxBatch)
+      const sliceController = new AbortController()
+      let remaining = slice.length
+      for (const item of slice) {
+        item.onSliceAbort = () => {
+          remaining -= 1
+          if (remaining <= 0) sliceController.abort()
+        }
+      }
       const calls: ReadonlyArray<RawBatchCall> = slice.map((item) => ({ id: item.id, path: item.path, ...(item.input !== undefined ? { input: item.input } : {}) }))
-      invokeBatchRaw(calls, new Headers(bucket.headers), bucket.viewerId).then(
+      invokeBatchRaw(calls, new Headers(bucket.headers), bucket.viewerId, sliceController.signal).then(
         ({ results }) => {
           for (const item of slice) {
+            item.cleanup()
+            if (item.aborted) continue
             const entry = results.get(item.id)
             if (entry === undefined) item.reject(new RpcClientError({ status: 500, code: "MISSING_BATCH_RESULT", message: `Missing batch result for ${item.path}`, data: null, path: item.path }))
             else if (entry.ok) item.resolve(entry.value)
             else item.reject(entry.error)
           }
         },
-        (err) => { for (const item of slice) item.reject(wrapNetworkError(item.path)(err)) }
+        (err) => {
+          for (const item of slice) {
+            item.cleanup()
+            if (!item.aborted) item.reject(wrapNetworkError(item.path)(err))
+          }
+        }
       )
     }
   }
@@ -198,8 +221,10 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
         const viewerId = getViewer(callOpts?.viewerId)
         if (viewerId !== undefined && !headers.has("x-viewer-id")) headers.set("x-viewer-id", viewerId)
         const isMulti = containsFile(input)
+        const itemSignal = callOpts?.signal ?? signal
 
-        if (batchCfg !== undefined && !isMulti && callOpts?.signal === undefined) {
+        if (batchCfg !== undefined && !isMulti) {
+          if (itemSignal.aborted) throw toAbortError(itemSignal)
           const key = `${viewerId ?? ""}\n${headerKey(headers)}`
           let bucket = pendingBuckets.get(key)
           if (bucket === undefined) {
@@ -207,7 +232,24 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
             pendingBuckets.set(key, bucket)
           }
           const promise = new Promise<unknown>((resolve, reject) => {
-            bucket!.items.push({ id: `q_${++seq}`, path, input, resolve, reject })
+            const onAbort = () => {
+              if (item.aborted) return
+              item.aborted = true
+              item.cleanup()
+              reject(toAbortError(itemSignal))
+              item.onSliceAbort?.()
+            }
+            const item: PendingAutoBatchItem = {
+              id: `q_${++seq}`,
+              path,
+              input,
+              resolve,
+              reject,
+              aborted: false,
+              cleanup: () => itemSignal.removeEventListener("abort", onAbort)
+            }
+            itemSignal.addEventListener("abort", onAbort, { once: true })
+            bucket!.items.push(item)
           })
           if (!bucket.scheduled) {
             bucket.scheduled = true

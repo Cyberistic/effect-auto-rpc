@@ -1060,4 +1060,77 @@ describe("effect-auto-rpc", () => {
 
     await handler.dispose()
   })
+
+  it("auto-batches TanStack Query v5 queryOptions() calls that pass fnCtx.signal and handles partial vs full slice abort cleanly", async () => {
+    const r = router({
+      items: {
+        get: rpc.input(Schema.Struct({ id: Schema.String })).handler(({ id }) => Effect.succeed({ id, ok: true })),
+        slow: rpc.input(Schema.Struct({ id: Schema.String })).handler(({ id }) =>
+          Effect.sleep("40 millis").pipe(Effect.as({ id, done: true }))
+        )
+      }
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const urls: Array<string> = []
+    let lastFetchAborted = false
+
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      batch: { windowMs: 5 },
+      fetch: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+        urls.push(url)
+        lastFetchAborted = false
+        init?.signal?.addEventListener("abort", () => { lastFetchAborted = true })
+        return handler(new Request(input, init))
+      }
+    })
+    const utils = createTanStackQueryUtils(client)
+
+    // 1. 3 concurrent TanStack Query v5 queryOptions calls (every one passes an AbortSignal!) -> ONE /__batch HTTP call!
+    const [r1, r2, r3] = await Promise.all([
+      utils.items.get.queryOptions({ input: { id: "1" } }).queryFn({ signal: new AbortController().signal }),
+      utils.items.get.queryOptions({ input: { id: "2" } }).queryFn({ signal: new AbortController().signal }),
+      utils.items.get.queryOptions({ input: { id: "3" } }).queryFn({ signal: new AbortController().signal })
+    ])
+    expect([r1, r2, r3]).toEqual([{ id: "1", ok: true }, { id: "2", ok: true }, { id: "3", ok: true }])
+    expect(urls).toEqual(["http://local/rpc/__batch"])
+
+    // 2. Partial abort in-flight: aborting item A rejects ONLY A while item B succeeds and batch fetch is NOT aborted!
+    const acA = new AbortController()
+    const acB = new AbortController()
+    const pA = client.items.slow({ id: "a" }, { signal: acA.signal })
+    const pB = client.items.slow({ id: "b" }, { signal: acB.signal })
+    setTimeout(() => acA.abort(new Error("unmounted A")), 15)
+    const [resA, resB] = await Promise.allSettled([pA, pB])
+    expect(resA.status).toBe("rejected")
+    expect(resB).toEqual({ status: "fulfilled", value: { id: "b", done: true } })
+    expect(lastFetchAborted).toBe(false)
+    expect(urls).toHaveLength(2)
+
+    // 3. Full abort in-flight: aborting EVERY item in the slice aborts the underlying /__batch HTTP fetch!
+    const acC = new AbortController()
+    const acD = new AbortController()
+    const pC = client.items.slow({ id: "c" }, { signal: acC.signal })
+    const pD = client.items.slow({ id: "d" }, { signal: acD.signal })
+    setTimeout(() => {
+      acC.abort(new Error("cancel C"))
+      acD.abort(new Error("cancel D"))
+    }, 15)
+    const [resC, resD] = await Promise.allSettled([pC, pD])
+    expect(resC.status).toBe("rejected")
+    expect(resD.status).toBe("rejected")
+    expect(lastFetchAborted).toBe(true)
+
+    // 4. Pre-flush abort of all queued items sends ZERO HTTP requests!
+    const urlsBefore = urls.length
+    const acPre = new AbortController()
+    const pPre = client.items.get({ id: "pre" }, { signal: acPre.signal })
+    acPre.abort(new Error("cancelled before flush"))
+    await expect(pPre).rejects.toThrow()
+    await new Promise((res) => setTimeout(res, 15))
+    expect(urls.length).toBe(urlsBefore)
+
+    await handler.dispose()
+  })
 })
