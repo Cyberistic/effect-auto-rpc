@@ -4,10 +4,23 @@ import { InvalidEnvelopeError, PayloadTooLargeError, parseJsonRequest, parseMult
 import { generateOpenApiDocument, type OpenApiDocument, type OpenApiOptions } from "./openapi.ts"
 import { EntityPoolCollector, InvalidInputError, RpcRequest, flattenRouter, resolveErrorHttpStatus, type AnyProcedure, type EntityRecord, type InferRouterServices, type Router } from "./procedure.ts"
 
-export interface BatchCallResultSuccess { readonly id: string; readonly ok: true; readonly data: WireEnvelope }
+export interface BatchCallResultSuccess { readonly id: string; readonly ok: true; readonly data?: WireEnvelope | undefined; readonly notModified?: boolean | undefined; readonly etag?: string | undefined }
 export interface BatchCallResultFailure { readonly id: string; readonly ok: false; readonly status: number; readonly error: Readonly<Record<string, unknown>> }
 export type BatchCallResult = BatchCallResultSuccess | BatchCallResultFailure
 export interface BatchResponsePayload { readonly results: ReadonlyArray<BatchCallResult>; readonly entities: ReadonlyArray<EntityRecord>; readonly entitiesMeta?: WireEnvelope["meta"] | undefined }
+
+/** Fast deterministic 64-bit content fingerprint (dual 32-bit FNV-1a + length) for per-atom conditional `/__batch` revalidation. */
+const computeEnvelopeEtag = (env: WireEnvelope): string => {
+  const s = JSON.stringify(env)
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193)
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b)
+  }
+  return `${s.length.toString(36)}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
+}
 
 export interface RpcHttpMiddlewareContext {
   readonly path: string
@@ -112,7 +125,14 @@ export const runProcedure = (proc: AnyProcedure, rawInput: unknown, path = "anon
 const decodeBatchRequest = Schema.decodeUnknownEffect(
   Schema.Struct({
     viewerId: Schema.optional(Schema.String),
-    calls: Schema.Array(Schema.Struct({ id: Schema.String, path: Schema.String, input: Schema.optional(Schema.Unknown) }))
+    calls: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        path: Schema.String,
+        input: Schema.optional(Schema.Unknown),
+        etag: Schema.optional(Schema.String)
+      })
+    )
   })
 )
 
@@ -183,7 +203,14 @@ export function createRpcHttpEffect<TRouter extends Router, R = InferRouterServi
                     Effect.provideService(HttpServerRequest.HttpServerRequest, httpReq)
                   )
                 )
-                if (Exit.isSuccess(callExit)) return { id: call.id, ok: true, data: serializeEnvelope(callExit.value) } satisfies BatchCallResultSuccess
+                if (Exit.isSuccess(callExit)) {
+                  const env = serializeEnvelope(callExit.value)
+                  const etag = computeEnvelopeEtag(env)
+                  if (call.etag !== undefined && call.etag === etag) {
+                    return { id: call.id, ok: true, notModified: true, etag } satisfies BatchCallResultSuccess
+                  }
+                  return { id: call.id, ok: true, data: env, etag } satisfies BatchCallResultSuccess
+                }
                 const mapped = mapRpcFailure(callExit.cause, proc, call.path, options.onDefect)
                 return { id: call.id, ok: false, status: mapped.status, error: mapped.body } satisfies BatchCallResultFailure
               }),

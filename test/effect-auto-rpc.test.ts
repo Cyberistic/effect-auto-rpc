@@ -1195,4 +1195,49 @@ describe("effect-auto-rpc", () => {
     await direct.dispose()
     await handler.dispose()
   })
+
+  it("supports per-atom conditional ETag revalidation (notModified: true) inside /__batch with >100x smaller wire & exact referential identity", async () => {
+    let version = 1
+    const r = router({
+      dashboard: {
+        bigPayload: rpc.handler(() =>
+          Effect.succeed({
+            version,
+            rows: Array.from({ length: 200 }, (_, i) => ({ id: i, label: `Metric row #${i}`, payload: "x".repeat(120) }))
+          })
+        )
+      }
+    })
+    const handler = createRpcHandler(r, { prefix: "/rpc" })
+    const responseSizes: Array<number> = []
+
+    const client = createRpcClient<typeof r>({
+      url: "http://local/rpc",
+      batch: { windowMs: 0, conditionalRevalidate: true },
+      fetch: async (input, init) => {
+        const res = await handler(new Request(input, init))
+        const body = await res.clone().text()
+        responseSizes.push(body.length)
+        return res
+      }
+    })
+
+    // 1. Cold fetch downloads full ~35 KB payload
+    const first = await client.dashboard.bigPayload()
+    expect(first.version).toBe(1)
+    expect(first.rows).toHaveLength(200)
+
+    // 2. Unchanged refetch -> server replies { ok: true, notModified: true, etag } (>100x smaller!) AND exact JS reference `===`!
+    const second = await client.dashboard.bigPayload()
+    expect(second).toBe(first) // Exact referential equality -> 0 React re-renders!
+    expect(responseSizes[0]! / responseSizes[1]!).toBeGreaterThan(100)
+
+    // 3. Underlying data changes -> server sends updated payload cleanly!
+    version = 2
+    const third = await client.dashboard.bigPayload()
+    expect(third.version).toBe(2)
+    expect(third).not.toBe(first)
+
+    await handler.dispose()
+  })
 })

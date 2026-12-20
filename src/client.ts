@@ -25,6 +25,14 @@ export interface RpcAutoBatchOptions {
   readonly windowMs?: number | undefined
   /** Maximum number of calls per `/__batch` request (default `50`). */
   readonly maxBatchSize?: number | undefined
+  /**
+   * Per-atom conditional revalidation (`ifNoneMatch` / `notModified`): caches per-call
+   * content ETags and sends them inside `/__batch`; unchanged atoms return ~55 bytes
+   * (`notModified: true`) and preserve exact JS object identity (0 React re-renders!).
+   */
+  readonly conditionalRevalidate?: boolean | undefined
+  /** Maximum cached ETag entries when `conditionalRevalidate` is enabled (default `256`). */
+  readonly maxEtagEntries?: number | undefined
 }
 
 export interface RpcClientOptions {
@@ -43,7 +51,7 @@ export interface RpcBatchDescriptor<Output = unknown> {
   readonly input: unknown
   readonly _output?: Output
 }
-export interface RawBatchCall { readonly id: string; readonly path: string; readonly input?: unknown }
+export interface RawBatchCall { readonly id: string; readonly path: string; readonly input?: unknown; readonly etag?: string | undefined }
 export type RpcBatchResults<T extends Record<string, RpcBatchDescriptor<any>>> = { readonly [K in keyof T]: T[K] extends RpcBatchDescriptor<infer O> ? O : unknown }
 export interface RpcBatchOutcome<T> { readonly results: T; readonly entities: ReadonlyArray<EntityRecord> }
 
@@ -146,6 +154,24 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
 
   let seq = 0
   const pendingBuckets = new Map<string, { readonly headers: Headers; readonly viewerId: string | undefined; readonly items: Array<PendingAutoBatchItem>; scheduled: boolean }>()
+  const conditionalRevalidate = batchCfg?.conditionalRevalidate ?? false
+  const maxEtagEntries = Math.max(16, batchCfg?.maxEtagEntries ?? 256)
+  const etagCache = new Map<string, { readonly etag: string; readonly value: unknown }>()
+
+  const etagKeyOf = (viewerId: string | undefined, path: string, input: unknown): string => {
+    let serialized = ""
+    try { serialized = input === undefined ? "" : JSON.stringify(serializeEnvelope(input)) } catch { serialized = String(input) }
+    return `${viewerId ?? ""}\n${path}\n${serialized}`
+  }
+
+  const rememberEtag = (key: string, etag: string, value: unknown): void => {
+    if (etagCache.has(key)) etagCache.delete(key)
+    else if (etagCache.size >= maxEtagEntries) {
+      const oldest = etagCache.keys().next().value
+      if (oldest !== undefined) etagCache.delete(oldest)
+    }
+    etagCache.set(key, { etag, value })
+  }
 
   const invokeBatchRaw = async (
     rawCalls: ReadonlyArray<RawBatchCall>,
@@ -154,12 +180,27 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     signal?: AbortSignal
   ): Promise<{ readonly results: ReadonlyMap<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>; readonly entities: ReadonlyArray<EntityRecord> }> => {
     if (!headers.has("content-type")) headers.set("content-type", "application/json")
+    const cacheKeysById = new Map<string, string>()
+    const wireCalls = rawCalls.map((c) => {
+      let etag = c.etag
+      if (conditionalRevalidate) {
+        const ck = etagKeyOf(viewerId, c.path, c.input)
+        cacheKeysById.set(c.id, ck)
+        if (etag === undefined) etag = etagCache.get(ck)?.etag
+      }
+      return {
+        id: c.id,
+        path: c.path,
+        ...(c.input !== undefined ? { input: serializeEnvelope(c.input) } : {}),
+        ...(etag !== undefined ? { etag } : {})
+      }
+    })
     const res = await fetchImpl(`${baseUrl}/__batch`, {
       method: "POST",
       headers,
       body: JSON.stringify({
         ...(viewerId !== undefined ? { viewerId } : {}),
-        calls: rawCalls.map((c) => ({ id: c.id, path: c.path, ...(c.input !== undefined ? { input: serializeEnvelope(c.input) } : {}) }))
+        calls: wireCalls
       }),
       ...(signal !== undefined ? { signal } : {})
     })
@@ -170,8 +211,23 @@ export const createRpcClient = <TRouter extends Router>(options: RpcClientOption
     if (entities.length > 0 && options.onEntities) await options.onEntities(entities)
     const out = new Map<string, { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }>()
     for (const item of batch.results) {
-      if (item.ok) out.set(item.id, { ok: true, value: deserializeEnvelope(item.data) })
-      else out.set(item.id, { ok: false, error: reviveRemoteError(item.status, item.id, item.error) })
+      if (item.ok) {
+        const ck = cacheKeysById.get(item.id)
+        if (item.notModified === true && ck !== undefined) {
+          const cached = etagCache.get(ck)
+          if (cached !== undefined) {
+            out.set(item.id, { ok: true, value: cached.value })
+            continue
+          }
+        }
+        const value = item.data !== undefined ? deserializeEnvelope(item.data) : undefined
+        if (conditionalRevalidate && ck !== undefined && item.etag !== undefined) {
+          rememberEtag(ck, item.etag, value)
+        }
+        out.set(item.id, { ok: true, value })
+      } else {
+        out.set(item.id, { ok: false, error: reviveRemoteError(item.status, item.id, item.error) })
+      }
     }
     return { results: out, entities }
   }
@@ -410,7 +466,7 @@ export const createEffectHttpClient = <TRouter extends Router>(
       const results: Record<string, unknown> = {}
       for (const item of batch.results) {
         if (!item.ok) return yield* Effect.fail(reviveRemoteError(item.status, item.id, item.error) as RpcClientError)
-        results[item.id] = deserializeEnvelope(item.data)
+        results[item.id] = item.data !== undefined ? deserializeEnvelope(item.data) : undefined
       }
       return { results, entities } satisfies RpcBatchOutcome<any>
     })
